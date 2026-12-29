@@ -19,6 +19,7 @@ Status text written by start.sh to $STATUS_FILE is shown in /ping and 503s.
 """
 
 import asyncio
+import json
 import os
 
 from aiohttp import ClientSession, ClientTimeout, web
@@ -127,48 +128,104 @@ def _log_env_names() -> None:
     print(f"handler: env names: {' '.join(names) or '(none)'}", flush=True)
 
 
-async def test_pod_heartbeat(app: web.Application) -> None:
-    """Experiment for RunPod's Hub/build tests (2026-12-30).
+def _test_log(msg: str, _count: dict = {}) -> None:
+    """Rate-limited log for the test-pod bridge (first 5 per message kind)."""
+    key = msg.split(":")[0]
+    _count[key] = _count.get(key, 0) + 1
+    if _count[key] <= 5:
+        print(f"handler: test-pod {msg}", flush=True)
 
-    In the test pod, RunPod's aiapi mock runs in the same container
-    (HOST_ACCESS_TOKEN=test) and never counted our worker (workersRunning=0),
-    although it was listening and ready. Queue workers announce themselves by
-    calling RUNPOD_WEBHOOK_PING (the RunPod SDK's heartbeat); load-balanced
-    workers have no SDK. This sends the same heartbeat, only in the test pod.
+
+async def test_pod_job_bridge(app: web.Application) -> None:
+    """Make RunPod's Hub/build tests work for this load-balanced worker.
+
+    Found 2026-12-30: the test pod runs RunPod's aiapi mock in the same
+    container (HOST_ACCESS_TOKEN=test) and provides the *queue-worker*
+    webhooks RUNPOD_WEBHOOK_GET_JOB / RUNPOD_WEBHOOK_POST_OUTPUT (no
+    RUNPOD_WEBHOOK_PING). It queues each tests.json case as a job and only
+    counts a worker that takes jobs (workersRunning stayed 0 although we were
+    listening and ready). So, in the test pod only, act like a queue worker:
+    take a job, replay its {method, path, body} against our own server, and
+    post the result. Real endpoints don't set HOST_ACCESS_TOKEN=test.
     """
     if os.environ.get("HOST_ACCESS_TOKEN") != "test":
         return
-    ping = os.environ.get("RUNPOD_WEBHOOK_PING", "")
-    if not ping:
-        print("handler: test pod detected, but RUNPOD_WEBHOOK_PING is not set", flush=True)
+    get_job = os.environ.get("RUNPOD_WEBHOOK_GET_JOB", "")
+    post_output = os.environ.get("RUNPOD_WEBHOOK_POST_OUTPUT", "")
+    if not get_job or not post_output:
+        _test_log("bridge: queue webhooks not set, nothing to do")
         return
+
     pod_id = os.environ.get("RUNPOD_POD_ID", "local")
-    url = ping.replace("$RUNPOD_POD_ID", pod_id).replace("$RUNPOD_ENDPOINT_ID", os.environ.get("RUNPOD_ENDPOINT_ID", ""))
-    headers = {}
-    if os.environ.get("RUNPOD_AI_API_KEY"):
-        headers["Authorization"] = os.environ["RUNPOD_AI_API_KEY"]
+    key = os.environ.get("RUNPOD_AI_API_KEY") or os.environ.get("RUNPOD_API_KEY") or ""
+    headers = {"Authorization": key} if key else {}
+    get_url = get_job.replace("$RUNPOD_POD_ID", pod_id).replace("$ID", pod_id)
+    done_tpl = post_output.replace("$RUNPOD_POD_ID", pod_id)
     session: ClientSession = app["session"]
-    logged = 0
+    own = f"http://127.0.0.1:{PORT}"
+    tests = os.environ.get("RUNPOD_TESTS", "")
+    _test_log(f"bridge: started (RUNPOD_TESTS {len(tests)} chars: {tests[:300]!r})")
+
+    # Take jobs only once the model is ready, so test timeouts measure the API.
+    while not await llama_ready(session):
+        await asyncio.sleep(2)
+    _test_log("bridge: model ready, polling for jobs")
+
     while True:
         try:
-            async with session.get(
-                url, headers=headers, params={"runpod_version": "lb-heartbeat"},
-                timeout=ClientTimeout(total=5),
-            ) as r:
-                if logged < 3:
-                    print(f"handler: test-pod heartbeat -> HTTP {r.status}", flush=True)
-                    logged += 1
+            async with session.get(get_url, headers=headers, params={"job_in_progress": "0"},
+                                   timeout=ClientTimeout(total=30)) as r:
+                raw = await r.read()
+                _test_log(f"get-job: HTTP {r.status}, {len(raw)} bytes")
+                if r.status != 200 or not raw.strip():
+                    await asyncio.sleep(1)
+                    continue
+                job = json.loads(raw)
         except Exception as e:
-            if logged < 3:
-                print(f"handler: test-pod heartbeat failed: {e}", flush=True)
-                logged += 1
-        await asyncio.sleep(5)
+            _test_log(f"get-job failed: {e!r}")
+            await asyncio.sleep(2)
+            continue
+
+        if isinstance(job, list):          # batch form
+            job = job[0] if job else {}
+        job_id = str(job.get("id", ""))
+        inp = job.get("input") or {}
+        _test_log(f"job: {job_id} input keys {sorted(inp) if isinstance(inp, dict) else type(inp).__name__}")
+
+        result: dict
+        try:
+            method = str(inp.get("method", "GET")).upper()
+            path = str(inp.get("path", "/"))
+            body = inp.get("body")
+            want = int(inp.get("status", 200))
+            async with session.request(method, own + path, json=body if body is not None else None,
+                                       timeout=ClientTimeout(total=600)) as up:
+                text = await up.text()
+                try:
+                    payload = json.loads(text)
+                except Exception:
+                    payload = text
+                if up.status == want:
+                    result = {"output": payload}
+                else:
+                    result = {"error": f"{method} {path}: HTTP {up.status}, expected {want}: {text[:500]}"}
+                _test_log(f"job-result: {method} {path} -> HTTP {up.status} (expected {want})")
+        except Exception as e:
+            result = {"error": f"bridge error: {e!r}"}
+
+        done_url = done_tpl.replace("$ID", job_id)
+        try:
+            async with session.post(done_url, headers={**headers, "Content-Type": "application/json"},
+                                    data=json.dumps(result), timeout=ClientTimeout(total=30)) as r:
+                _test_log(f"post-output: HTTP {r.status}")
+        except Exception as e:
+            _test_log(f"post-output failed: {e!r}")
 
 
 async def on_startup(app: web.Application) -> None:
     app["session"] = ClientSession(auto_decompress=False)
     _log_env_names()
-    app["heartbeat"] = asyncio.create_task(test_pod_heartbeat(app))
+    app["heartbeat"] = asyncio.create_task(test_pod_job_bridge(app))
 
 
 async def on_cleanup(app: web.Application) -> None:
