@@ -31,7 +31,8 @@ LLAMA_API_KEY="${LLAMA_API_KEY:-}"
 MODEL_SOURCE="${MODEL_SOURCE:-auto}"      # auto | volume | hf
 LOCAL_COPY="${LOCAL_COPY:-auto}"          # auto | 1 | 0  (use the local container disk)
 LOCAL_ROOT="${LOCAL_ROOT:-/local-models}" # on the container disk
-COPY_STREAMS="${COPY_STREAMS:-8}"         # parallel readers per file for volume -> local
+COPY_STREAMS="${COPY_STREAMS:-1}"         # readers per file for volume -> local (all files run at once)
+COPY_BS_MB="${COPY_BS_MB:-8}"             # read size per call; 64 MiB x 8 streams failed with ENOMEM on the global volume
 SEED_VOLUME="${SEED_VOLUME:-1}"           # copy a fresh download to the volume in the background
 PRELOAD="${PRELOAD:-1}"                   # only used when loading straight from the volume
 export PORT="${PORT:-80}"
@@ -98,21 +99,25 @@ hf_download() {
     [[ -f "${MODEL_PATH}" ]] || fail "model download failed (repo=${HF_REPO} quant=${QUANT})"
 }
 
-# Parallel copy of every model file in $1 to $2 (same relative paths).
-# COPY_STREAMS dd readers per file, all files at once.
+# Copy every model file in $1 to $2 (same relative paths). All files at once,
+# $3 readers per file (default COPY_STREAMS), $4 MiB per read (default COPY_BS_MB).
+# Measured on the global volume (fuseblk): one sequential reader per file is
+# fast (~400 MB/s for a checksum pass); 8 readers x 64 MiB failed with
+# "Cannot allocate memory" from the FUSE client.
 parallel_copy() {
-    local src="$1" dst="$2" pids=() f rel out size blocks per i
+    local src="$1" dst="$2" streams="${3:-${COPY_STREAMS}}" bs_mb="${4:-${COPY_BS_MB}}"
+    local pids=() f rel out size blocks per i bs=$(( ${4:-${COPY_BS_MB}} * 1048576 ))
     while read -r f; do
         rel="${f#"${src}"/}"
         out="${dst}/${rel}"
         mkdir -p "$(dirname "${out}")"
         size=$(stat -c %s "$f")
         truncate -s "${size}" "${out}" || return 1
-        blocks=$(( (size + 67108863) / 67108864 ))          # 64 MiB blocks
-        per=$(( (blocks + COPY_STREAMS - 1) / COPY_STREAMS ))
-        for (( i = 0; i < COPY_STREAMS; i++ )); do
+        blocks=$(( (size + bs - 1) / bs ))
+        per=$(( (blocks + streams - 1) / streams ))
+        for (( i = 0; i < streams; i++ )); do
             (( i * per < blocks )) || break
-            dd if="$f" of="${out}" bs=64M skip=$(( i * per )) seek=$(( i * per )) count="${per}" \
+            dd if="$f" of="${out}" bs="${bs_mb}M" skip=$(( i * per )) seek=$(( i * per )) count="${per}" \
                iflag=fullblock conv=notrunc,nocreat status=none &
             pids+=($!)
         done
@@ -171,13 +176,21 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
         # Model is on the volume.
         size=$(dir_bytes "${VOL_DIR}")
         if use_local && local_fits "${size}"; then
-            status "copying model from volume to local disk (${COPY_STREAMS} streams per file)"
+            status "copying model from volume to local disk (${COPY_STREAMS} reader(s) per file, ${COPY_BS_MB} MiB reads)"
             if parallel_copy "${VOL_DIR}" "${LOCAL_DIR}"; then
                 MODEL_PATH="$(find_model "${LOCAL_DIR}")"; LOADED_FROM="local copy of volume"
             else
-                echo "WARNING: local copy failed, loading from the volume instead"
+                # Retry once, as gently as possible, before the slow path.
+                status "copy failed, retrying with 1 reader per file and 1 MiB reads"
                 rm -rf "${LOCAL_DIR}"
+                if parallel_copy "${VOL_DIR}" "${LOCAL_DIR}" 1 1; then
+                    MODEL_PATH="$(find_model "${LOCAL_DIR}")"; LOADED_FROM="local copy of volume"
+                else
+                    echo "WARNING: local copy failed twice, loading from the volume instead"
+                    rm -rf "${LOCAL_DIR}"
+                fi
             fi
+            [[ -n "${MODEL_PATH}" ]] && status "copy done"
         fi
         if [[ -z "${MODEL_PATH}" ]]; then
             MODEL_PATH="$(find_model "${VOL_DIR}")"; LOADED_FROM="volume"
