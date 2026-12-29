@@ -29,7 +29,7 @@ The same model is also packaged as a RunPod Hub listing: a Docker image ([Docker
 |---|---|
 | GPU | 1× RTX PRO 6000 (96 GB) |
 | Model | `unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF`, `UD-Q4_K_XL` (~84 GB); `UD-IQ4_XS` (~65 GB) as a preset |
-| Storage | Attach a **network volume of at least 100 GB** (Serverless: `/runpod-volume`, Pod: `/workspace`). The first start downloads the model there; later starts only load it. Without a volume, every cold start downloads ~84 GB. |
+| Storage | **Container disk at least 110 GB**: the model is always loaded from the worker's local disk. Optionally attach a volume of at least 100 GB (Serverless: `/runpod-volume`, Pod: `/workspace`): the first start downloads from Hugging Face to the local disk and copies the model to the volume in the background; later starts copy it from the volume in parallel. Without a volume, every cold start downloads ~84 GB from Hugging Face. |
 | Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1` |
 | API | OpenAI-compatible: `https://<ENDPOINT_ID>.api.runpod.ai/v1/chat/completions` with your RunPod API key. Model id: `nemotron` (`MODEL_ALIAS`). |
 | Reasoning | On by default. Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`. |

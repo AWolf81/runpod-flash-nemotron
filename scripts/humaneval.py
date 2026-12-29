@@ -587,7 +587,7 @@ def main() -> None:
         type=int,
         default=0,
         help="Max tokens per completion (reasoning and answer share it). "
-        "Default: 1024 with --reasoning off, 8192 otherwise",
+        "Default: 2048 with --reasoning off, 8192 otherwise",
     )
     parser.add_argument(
         "--reasoning",
@@ -614,7 +614,8 @@ def main() -> None:
 
     args.n = max(1, min(args.n, 164))
     if args.max_tokens <= 0:
-        args.max_tokens = 1024 if args.reasoning == "off" else 8192
+        # 1024 cut off 2/164 answers (HumanEval/129, /130) in the 2026-12-29 run.
+        args.max_tokens = 2048 if args.reasoning == "off" else 8192
     args.preview_chars = max(80, args.preview_chars)
 
     sys.exit(run_humaneval(args))

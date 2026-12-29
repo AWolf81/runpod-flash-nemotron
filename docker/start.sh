@@ -2,9 +2,20 @@
 # Entry point of the RunPod Hub / template image (see Dockerfile).
 #
 # 1. Start the proxy on $PORT right away, so RunPod's /ping sees "initializing" (204).
-# 2. Download the GGUF into the volume if it is not there yet.
-# 3. Pre-read the shards into page cache (much faster cold starts from a network volume).
-# 4. Start llama-server on 127.0.0.1:$LLAMA_PORT. The proxy reports 200 once it is ready.
+# 2. Get the model onto the worker's LOCAL container disk, the fastest place to
+#    load it from:
+#      - model already on the volume  -> parallel copy volume -> local disk
+#      - not on the volume yet         -> download HF -> local disk, then seed
+#                                         the volume in the background
+#      - no volume (or MODEL_SOURCE=hf) -> download HF -> local disk
+#    Falls back to loading straight from the volume when the local disk is too
+#    small (or LOCAL_COPY=0), with the page-cache preload as before.
+# 3. Start llama-server on 127.0.0.1:$LLAMA_PORT. The proxy reports 200 once it is ready.
+#
+# Why: on RunPod's global volume nothing stays in the page cache, so the old
+# preload + mmap read the 84 GB twice at ~100-160 MB/s (~20 min). Measured
+# 2026-12-29: download 7:22, preload 8:40, load 11:27. A local copy is read once
+# in parallel and then loads from local disk.
 set -uo pipefail
 
 # ── Settings (all overridable as template env vars) ──────────────────────────
@@ -17,69 +28,196 @@ LLAMA_N_GPU_LAYERS="${LLAMA_N_GPU_LAYERS:-99}"
 LLAMA_FLASH_ATTN="${LLAMA_FLASH_ATTN:-on}"
 LLAMA_EXTRA_ARGS="${LLAMA_EXTRA_ARGS:-}"
 LLAMA_API_KEY="${LLAMA_API_KEY:-}"
-PRELOAD="${PRELOAD:-1}"
+MODEL_SOURCE="${MODEL_SOURCE:-auto}"      # auto | volume | hf
+LOCAL_COPY="${LOCAL_COPY:-auto}"          # auto | 1 | 0  (use the local container disk)
+LOCAL_ROOT="${LOCAL_ROOT:-/local-models}" # on the container disk
+COPY_STREAMS="${COPY_STREAMS:-8}"         # parallel readers per file for volume -> local
+SEED_VOLUME="${SEED_VOLUME:-1}"           # copy a fresh download to the volume in the background
+PRELOAD="${PRELOAD:-1}"                   # only used when loading straight from the volume
 export PORT="${PORT:-80}"
 export LLAMA_PORT="${LLAMA_PORT:-8081}"
 export STATUS_FILE="${STATUS_FILE:-/tmp/nemotron-status}"
 
 LLAMA_BIN="${LLAMA_BIN:-/app/llama-server}"
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+T0=$(date +%s)
 
-status() { echo "$*" > "${STATUS_FILE}"; echo "==> $*"; }
+status() { echo "$*" > "${STATUS_FILE}"; echo "==> [$(( $(date +%s) - T0 ))s] $*"; }
+gib() { awk -v b="$1" 'BEGIN{printf "%.1f GiB", b/1073741824}'; }
 
-# ── Where the model lives ────────────────────────────────────────────────────
-# Serverless network volume: /runpod-volume. Pod volume: /workspace.
-if [[ -n "${MODEL_ROOT:-}" ]]; then
-    :
-elif [[ -d /runpod-volume ]]; then
-    MODEL_ROOT=/runpod-volume
-elif [[ -d /workspace ]]; then
-    MODEL_ROOT=/workspace
-else
-    MODEL_ROOT=/models
-    echo "WARNING: no volume found (/runpod-volume or /workspace)."
-    echo "         The model is downloaded to the container disk on EVERY start."
+# First shard (or the single file) of the quant in a directory.
+find_model() {
+    find "$1" -type f -name "*${QUANT}*.gguf" ! -iname "*mmproj*" 2>/dev/null \
+        | sort | awk '/-00001-of-/{print; found=1; exit} {first = first ? first : $0} END{if(!found && first) print first}'
+}
+model_files() { find "$1" -type f -name "*${QUANT}*.gguf" ! -iname "*mmproj*" 2>/dev/null | sort; }
+dir_bytes() { local t=0 s; while read -r f; do s=$(stat -c %s "$f"); t=$((t + s)); done < <(model_files "$1"); echo "$t"; }
+free_bytes() { mkdir -p "$1"; df --output=avail -B1 "$1" | tail -n 1 | tr -d ' '; }
+
+# ── Volume ───────────────────────────────────────────────────────────────────
+# Serverless network/global volume: /runpod-volume. Pod volume: /workspace.
+VOLUME_ROOT="${MODEL_ROOT:-}"
+if [[ -z "${VOLUME_ROOT}" ]]; then
+    if [[ -d /runpod-volume ]]; then VOLUME_ROOT=/runpod-volume
+    elif [[ -d /workspace ]]; then VOLUME_ROOT=/workspace
+    fi
 fi
 REPO_SLUG="${HF_REPO//\//--}"
-MODEL_DIR="${MODEL_ROOT}/models/${REPO_SLUG}/${QUANT}"
+LOCAL_DIR="${LOCAL_ROOT}/${REPO_SLUG}/${QUANT}"
+VOL_DIR=""
+[[ -n "${VOLUME_ROOT}" ]] && VOL_DIR="${VOLUME_ROOT}/models/${REPO_SLUG}/${QUANT}"
+MARKER_NAME=".complete"
+
+if [[ "${MODEL_SOURCE}" == "auto" ]]; then
+    MODEL_SOURCE=$([[ -n "${VOL_DIR}" ]] && echo volume || echo hf)
+fi
+if [[ "${MODEL_SOURCE}" == "volume" && -z "${VOL_DIR}" ]]; then
+    echo "WARNING: MODEL_SOURCE=volume but no volume is mounted; using hf"
+    MODEL_SOURCE=hf
+fi
 
 # ── 1. Proxy ─────────────────────────────────────────────────────────────────
 status "starting"
 python3 "${APP_DIR}/handler.py" &
 PROXY_PID=$!
 
-shutdown() { kill "${LLAMA_PID:-}" "${PROXY_PID}" 2>/dev/null; exit 0; }
+shutdown() { kill "${LLAMA_PID:-}" "${PROXY_PID}" "${SEED_PID:-}" 2>/dev/null; exit 0; }
 trap shutdown SIGTERM SIGINT
 
-# ── 2. Download (once per volume) ────────────────────────────────────────────
-# A lock so that two workers sharing one volume don't download at the same time.
-mkdir -p "${MODEL_DIR}"
-LOCK="${MODEL_DIR}/.download.lock"
-exec 9>"${LOCK}"
-status "downloading ${HF_REPO} ${QUANT} to ${MODEL_DIR}"
-if ! flock -w 7200 9; then
-    echo "WARNING: could not get the download lock after 2h, downloading anyway"
-fi
-MODEL_PATH="$(python3 "${APP_DIR}/download.py" "${HF_REPO}" "${QUANT}" "${MODEL_DIR}" | tail -n 1)"
-DL_RC=$?
-flock -u 9
-if [[ ${DL_RC} -ne 0 || ! -f "${MODEL_PATH}" ]]; then
-    status "error: model download failed (repo=${HF_REPO} quant=${QUANT})"
-    # Keep the proxy up so the error is visible on /health instead of a crash loop.
+fail() {
+    status "error: $*"
+    # Keep the proxy up so the error is visible in the logs instead of a crash loop.
     wait "${PROXY_PID}"
     exit 1
-fi
-echo "    model: ${MODEL_PATH}"
+}
 
-# ── 3. Pre-read shards into page cache ───────────────────────────────────────
-# Network volumes read at ~200 MB/s per stream; parallel reads fill the page
-# cache much faster, then llama-server loads from RAM.
-# Measured on the Flash deployment: ~16.5 min -> ~8.75 min cold start.
-if [[ "${PRELOAD}" == "1" ]]; then
+# Download HF -> $1. Prints nothing; sets MODEL_PATH.
+hf_download() {
+    status "downloading ${HF_REPO} ${QUANT} to $1"
+    MODEL_PATH="$(python3 "${APP_DIR}/download.py" "${HF_REPO}" "${QUANT}" "$1" | tail -n 1)"
+    [[ -f "${MODEL_PATH}" ]] || fail "model download failed (repo=${HF_REPO} quant=${QUANT})"
+}
+
+# Parallel copy of every model file in $1 to $2 (same relative paths).
+# COPY_STREAMS dd readers per file, all files at once.
+parallel_copy() {
+    local src="$1" dst="$2" pids=() f rel out size blocks per i
+    while read -r f; do
+        rel="${f#"${src}"/}"
+        out="${dst}/${rel}"
+        mkdir -p "$(dirname "${out}")"
+        size=$(stat -c %s "$f")
+        truncate -s "${size}" "${out}" || return 1
+        blocks=$(( (size + 67108863) / 67108864 ))          # 64 MiB blocks
+        per=$(( (blocks + COPY_STREAMS - 1) / COPY_STREAMS ))
+        for (( i = 0; i < COPY_STREAMS; i++ )); do
+            (( i * per < blocks )) || break
+            dd if="$f" of="${out}" bs=64M skip=$(( i * per )) seek=$(( i * per )) count="${per}" \
+               iflag=fullblock conv=notrunc,nocreat status=none &
+            pids+=($!)
+        done
+    done < <(model_files "${src}")
+    local rc=0 p
+    for p in "${pids[@]}"; do wait "$p" || rc=1; done
+    # Verify sizes.
+    while read -r f; do
+        rel="${f#"${src}"/}"
+        [[ "$(stat -c %s "$f")" == "$(stat -c %s "${dst}/${rel}" 2>/dev/null)" ]] || rc=1
+    done < <(model_files "${src}")
+    return "${rc}"
+}
+
+# Copy a fresh local download to the volume (background), atomically per file,
+# then write the marker so later workers copy from the volume.
+seed_volume() {
+    local f rel tmp
+    mkdir -p "${VOL_DIR}"
+    while read -r f; do
+        rel="${f#"${LOCAL_DIR}"/}"
+        mkdir -p "$(dirname "${VOL_DIR}/${rel}")"
+        tmp="${VOL_DIR}/${rel}.partial-${HOSTNAME:-$$}"
+        cp "$f" "${tmp}" && mv -f "${tmp}" "${VOL_DIR}/${rel}" || { rm -f "${tmp}"; return 1; }
+    done < <(model_files "${LOCAL_DIR}")
+    model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
+    echo "==> volume seeded: ${VOL_DIR}"
+}
+
+# ── 2. Get the model ─────────────────────────────────────────────────────────
+MODEL_PATH=""
+LOADED_FROM=""
+
+local_fits() {   # $1 = bytes needed
+    local need=$(( $1 + 2147483648 ))   # + 2 GiB slack
+    local free; free=$(free_bytes "${LOCAL_ROOT}")
+    echo "    local disk: $(gib "${free}") free, model needs $(gib "$1")"
+    (( free >= need ))
+}
+use_local() { [[ "${LOCAL_COPY}" != "0" ]]; }
+
+if [[ "${MODEL_SOURCE}" == "volume" ]]; then
+    echo "    volume: ${VOL_DIR} (fs type: $(stat -f -c %T "${VOLUME_ROOT}" 2>/dev/null))"
+    mkdir -p "${VOL_DIR}"
+
+    # A volume filled by an older version of this image has no marker yet:
+    # let huggingface_hub verify/finish it, then write the marker.
+    if [[ ! -f "${VOL_DIR}/${MARKER_NAME}" && -n "$(find_model "${VOL_DIR}")" ]]; then
+        exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
+        hf_download "${VOL_DIR}"
+        model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
+        flock -u 9
+    fi
+
+    if [[ -f "${VOL_DIR}/${MARKER_NAME}" ]]; then
+        # Model is on the volume.
+        size=$(dir_bytes "${VOL_DIR}")
+        if use_local && local_fits "${size}"; then
+            status "copying model from volume to local disk (${COPY_STREAMS} streams per file)"
+            if parallel_copy "${VOL_DIR}" "${LOCAL_DIR}"; then
+                MODEL_PATH="$(find_model "${LOCAL_DIR}")"; LOADED_FROM="local copy of volume"
+            else
+                echo "WARNING: local copy failed, loading from the volume instead"
+                rm -rf "${LOCAL_DIR}"
+            fi
+        fi
+        if [[ -z "${MODEL_PATH}" ]]; then
+            MODEL_PATH="$(find_model "${VOL_DIR}")"; LOADED_FROM="volume"
+        fi
+    else
+        # First start on this volume.
+        size=$(python3 "${APP_DIR}/download.py" --size "${HF_REPO}" "${QUANT}" 2>/dev/null || echo 0)
+        if use_local && [[ "${size}" -gt 0 ]] && local_fits "${size}"; then
+            hf_download "${LOCAL_DIR}"; LOADED_FROM="local download"
+            if [[ "${SEED_VOLUME}" == "1" ]]; then
+                ( seed_volume || echo "WARNING: seeding the volume failed; the next worker downloads again" ) &
+                SEED_PID=$!
+            fi
+        else
+            exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
+            hf_download "${VOL_DIR}"
+            model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
+            flock -u 9
+            LOADED_FROM="volume"
+        fi
+    fi
+else
+    # No volume: download straight to the local disk on every cold start.
+    size=$(python3 "${APP_DIR}/download.py" --size "${HF_REPO}" "${QUANT}" 2>/dev/null || echo 0)
+    if [[ "${size}" -gt 0 ]] && ! local_fits "${size}"; then
+        fail "container disk too small for ${QUANT} ($(gib "${size}")); raise containerDiskInGb or attach a volume"
+    fi
+    hf_download "${LOCAL_DIR}"; LOADED_FROM="local download"
+fi
+
+[[ -f "${MODEL_PATH}" ]] || fail "no model file found"
+echo "    model: ${MODEL_PATH} (${LOADED_FROM})"
+
+# ── Pre-read into page cache: only when loading straight from the volume ─────
+# Helped on network volumes with the Flash setup (~16.5 -> ~8.75 min); useless
+# on the global volume, which does not keep pages cached. Set PRELOAD=0 there.
+if [[ "${LOADED_FROM}" == "volume" && "${PRELOAD}" == "1" ]]; then
     status "preloading model into page cache"
     preload_pids=()
-    for f in "$(dirname "${MODEL_PATH}")"/*"${QUANT}"*.gguf; do
-        [[ -f "$f" ]] || continue
+    while read -r f; do
         size=$(stat -c %s "$f")
         blocks=$(( size / 134217728 + 1 ))      # 128 MiB blocks
         per=$(( (blocks + 3) / 4 ))
@@ -87,12 +225,11 @@ if [[ "${PRELOAD}" == "1" ]]; then
             dd if="$f" of=/dev/null bs=128M skip=$(( i * per )) count="${per}" status=none &
             preload_pids+=($!)
         done
-    done
-    # Only wait for the dd readers, never for the proxy.
+    done < <(model_files "$(dirname "${MODEL_PATH}")")
     [[ ${#preload_pids[@]} -gt 0 ]] && wait "${preload_pids[@]}"
 fi
 
-# ── 4. llama-server ──────────────────────────────────────────────────────────
+# ── 3. llama-server ──────────────────────────────────────────────────────────
 status "loading model into GPU"
 args=(
     --model "${MODEL_PATH}"
@@ -124,5 +261,5 @@ LLAMA_PID=$!
 wait "${LLAMA_PID}"
 RC=$?
 status "error: llama-server exited with code ${RC}"
-kill "${PROXY_PID}" 2>/dev/null
+kill "${PROXY_PID}" "${SEED_PID:-}" 2>/dev/null
 exit "${RC}"

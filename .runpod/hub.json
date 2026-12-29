@@ -1,12 +1,12 @@
 {
   "title": "Nemotron Super 120B (llama.cpp, OpenAI API)",
-  "description": "NVIDIA Nemotron Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL) on llama.cpp's llama-server with an OpenAI-compatible API. One RTX PRO 6000 (96 GB). Attach a network volume of at least 100 GB so the ~84 GB model is downloaded only once. Community project, not affiliated with NVIDIA or RunPod.",
+  "description": "NVIDIA Nemotron Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL) on llama.cpp's llama-server with an OpenAI-compatible API. One RTX PRO 6000 (96 GB). Use a container disk of at least 110 GB; optionally attach a volume of at least 100 GB so the ~84 GB model is downloaded from Hugging Face only once. Community project, not affiliated with NVIDIA or RunPod.",
   "type": "serverless",
   "category": "language",
   "config": {
     "runsOn": "GPU",
     "endpointType": "LB",
-    "containerDiskInGb": 20,
+    "containerDiskInGb": 110,
     "gpuCount": 1,
     "gpuIds": "BLACKWELL_96",
     "allowedCudaVersions": ["12.8", "12.9", "13.0"],
@@ -90,6 +90,34 @@
           "type": "string",
           "description": "Leave empty on Serverless (RunPod's API key protects the endpoint). Set it when you deploy as a Pod, whose proxy URL is public.",
           "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "LOCAL_COPY",
+        "input": {
+          "name": "Copy model to local disk",
+          "type": "string",
+          "description": "auto: copy the model from the volume (or download it) to the worker's local container disk and load it from there, if the disk is big enough. Much faster cold starts than loading from a volume. 0: load straight from the volume.",
+          "default": "auto",
+          "options": [
+            { "label": "auto", "value": "auto" },
+            { "label": "off (load from volume)", "value": "0" }
+          ],
+          "advanced": true
+        }
+      },
+      {
+        "key": "MODEL_SOURCE",
+        "input": {
+          "name": "Model source",
+          "type": "string",
+          "description": "auto: use the attached volume, or Hugging Face when there is none. hf: always download from Hugging Face to the local disk (no volume needed).",
+          "default": "auto",
+          "options": [
+            { "label": "auto", "value": "auto" },
+            { "label": "Hugging Face every cold start", "value": "hf" }
+          ],
           "advanced": true
         }
       },
