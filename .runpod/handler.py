@@ -1,0 +1,125 @@
+"""Front door on $PORT for RunPod load-balanced workers and pods.
+
+Named handler.py and kept in .runpod/ because the RunPod Hub expects a
+handler.py there (or in the repo root). It lives in .runpod/ so the Flash
+build, which packages the repo root, does not pick it up. The Dockerfile
+copies it into the image; docker/start.sh runs it.
+
+- GET /ping  : 200 when llama-server is ready, 204 while the model downloads
+               or loads (RunPod LB treats 204 as "initializing"; any other
+               code would mark the worker unhealthy).
+- GET /health: JSON with the current startup step (503 until ready).
+- everything else is streamed through to llama-server on 127.0.0.1:$LLAMA_PORT
+  (SSE streaming included). While the model is not ready, API calls get a
+  503 with a readable status instead of a connection error.
+
+Status text written by start.sh to $STATUS_FILE is shown in /ping and 503s.
+"""
+
+import asyncio
+import os
+
+from aiohttp import ClientSession, ClientTimeout, web
+
+PORT = int(os.environ.get("PORT", "80"))
+LLAMA_PORT = int(os.environ.get("LLAMA_PORT", "8081"))
+STATUS_FILE = os.environ.get("STATUS_FILE", "/tmp/nemotron-status")
+UPSTREAM = f"http://127.0.0.1:{LLAMA_PORT}"
+
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+}
+
+
+def status_text() -> str:
+    try:
+        with open(STATUS_FILE) as f:
+            return f.read().strip() or "starting"
+    except OSError:
+        return "starting"
+
+
+async def llama_ready(session: ClientSession) -> bool:
+    try:
+        async with session.get(f"{UPSTREAM}/health", timeout=ClientTimeout(total=2)) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+async def ping(request: web.Request) -> web.Response:
+    if await llama_ready(request.app["session"]):
+        return web.json_response({"status": "ready"})
+    # 204 must not carry a body.
+    return web.Response(status=204, headers={"X-Nemotron-Status": status_text()})
+
+
+async def health(request: web.Request) -> web.Response:
+    ready = await llama_ready(request.app["session"])
+    return web.json_response(
+        {"status": "ready" if ready else status_text()},
+        status=200 if ready else 503,
+    )
+
+
+async def proxy(request: web.Request) -> web.StreamResponse:
+    session: ClientSession = request.app["session"]
+    if not await llama_ready(session):
+        return web.json_response(
+            {"error": {"message": f"model not ready: {status_text()}", "type": "unavailable"}},
+            status=503,
+        )
+
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
+    # RunPod's gateway authenticates with the RunPod API key. Only forward the
+    # client's Authorization header when llama-server has its own key set
+    # (pod deployments); otherwise llama-server needs none.
+    if not os.environ.get("LLAMA_API_KEY"):
+        headers.pop("Authorization", None)
+        headers.pop("authorization", None)
+
+    body = await request.read()
+    try:
+        async with session.request(
+            request.method,
+            f"{UPSTREAM}{request.rel_url}",
+            headers=headers,
+            data=body if body else None,
+            timeout=ClientTimeout(total=None, sock_read=1800),
+        ) as upstream:
+            resp = web.StreamResponse(
+                status=upstream.status,
+                headers={k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP},
+            )
+            await resp.prepare(request)
+            async for chunk in upstream.content.iter_any():
+                await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+    except (ConnectionResetError, asyncio.CancelledError):
+        raise
+    except Exception as e:
+        return web.json_response({"error": {"message": f"proxy error: {e}", "type": "proxy"}}, status=502)
+
+
+async def on_startup(app: web.Application) -> None:
+    app["session"] = ClientSession(auto_decompress=False)
+
+
+async def on_cleanup(app: web.Application) -> None:
+    await app["session"].close()
+
+
+def main() -> None:
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/ping", ping)
+    app.router.add_get("/health", health)
+    app.router.add_route("*", "/{tail:.*}", proxy)
+    web.run_app(app, host="0.0.0.0", port=PORT, access_log=None)
+
+
+if __name__ == "__main__":
+    main()

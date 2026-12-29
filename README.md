@@ -18,6 +18,25 @@ What's missing before this could serve production traffic:
 
 For personal use all of this is fine — you control the key, you know the latency, you're the only user.
 
+## Deploy Without Flash (RunPod Hub)
+
+<!-- TODO: replace with the Hub listing link once RunPod has approved it, and add the badge:
+[![RunPod Hub](https://img.shields.io/badge/RunPod-Hub-673ab7)](HUB_LINK?ref=nqca85x5) -->
+
+The same model is also packaged as a RunPod Hub listing: a Docker image ([Dockerfile](Dockerfile), [docker/start.sh](docker/start.sh), [.runpod/handler.py](.runpod/handler.py)) on the official llama.cpp CUDA image, with no Flash and no build step. Deploy it as a **Serverless load-balanced endpoint** (scales to zero) or as a **Pod**.
+
+| Setting | Value |
+|---|---|
+| GPU | 1× RTX PRO 6000 (96 GB) |
+| Model | `unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF`, `UD-Q4_K_XL` (~84 GB); `UD-IQ4_XS` (~65 GB) as a preset |
+| Storage | Attach a **network volume of at least 100 GB** (Serverless: `/runpod-volume`, Pod: `/workspace`). The first start downloads the model there; later starts only load it. Without a volume, every cold start downloads ~84 GB. |
+| Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1` |
+| API | OpenAI-compatible: `https://<ENDPOINT_ID>.api.runpod.ai/v1/chat/completions` with your RunPod API key. Model id: `nemotron` (`MODEL_ALIAS`). |
+| Reasoning | On by default. Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`. |
+| Pods | Set `LLAMA_API_KEY`: a pod's proxy URL is public. |
+
+All settings are environment variables; see [.runpod/hub.json](.runpod/hub.json) and the top of [docker/start.sh](docker/start.sh). `GET /ping` returns 204 while the model downloads or loads and 200 when it is ready; `GET /health` shows the current step.
+
 ## What You Get
 
 - One-file RunPod Flash deployment in [nemotron.py](nemotron.py)

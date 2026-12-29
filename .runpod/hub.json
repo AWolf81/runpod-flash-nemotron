@@ -1,0 +1,118 @@
+{
+  "title": "Nemotron Super 120B (llama.cpp, OpenAI API)",
+  "description": "NVIDIA Nemotron Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL) on llama.cpp's llama-server with an OpenAI-compatible API. One RTX PRO 6000 (96 GB). Attach a network volume of at least 100 GB so the ~84 GB model is downloaded only once. Community project, not affiliated with NVIDIA or RunPod.",
+  "type": "serverless",
+  "category": "language",
+  "config": {
+    "runsOn": "GPU",
+    "endpointType": "LB",
+    "containerDiskInGb": 20,
+    "gpuCount": 1,
+    "gpuIds": "BLACKWELL_96",
+    "allowedCudaVersions": ["12.8", "12.9", "13.0"],
+    "presets": [
+      {
+        "name": "Nemotron 3 Super - UD-Q4_K_XL (default)",
+        "defaults": {
+          "HF_REPO": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+          "QUANT": "UD-Q4_K_XL"
+        }
+      },
+      {
+        "name": "Nemotron 3 Super - UD-IQ4_XS (smaller, faster cold start)",
+        "defaults": {
+          "HF_REPO": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+          "QUANT": "UD-IQ4_XS"
+        }
+      }
+    ],
+    "env": [
+      {
+        "key": "HF_REPO",
+        "input": {
+          "name": "Hugging Face GGUF repo",
+          "type": "string",
+          "description": "Repo with the GGUF files.",
+          "default": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+          "advanced": true
+        }
+      },
+      {
+        "key": "QUANT",
+        "input": {
+          "name": "Quant",
+          "type": "string",
+          "description": "Quant to download and serve. UD-Q4_K_XL: ~84 GB, higher precision. UD-IQ4_XS: ~65 GB, faster cold start.",
+          "default": "UD-Q4_K_XL",
+          "options": [
+            { "label": "UD-Q4_K_XL (~84 GB)", "value": "UD-Q4_K_XL" },
+            { "label": "UD-IQ4_XS (~65 GB)", "value": "UD-IQ4_XS" }
+          ]
+        }
+      },
+      {
+        "key": "LLAMA_CTX_SIZE",
+        "input": {
+          "name": "Context size",
+          "type": "number",
+          "description": "Context window in tokens (per server; shared across parallel slots).",
+          "default": 131072,
+          "min": 4096,
+          "max": 131072
+        }
+      },
+      {
+        "key": "LLAMA_PARALLEL",
+        "input": {
+          "name": "Parallel slots",
+          "type": "number",
+          "description": "Concurrent requests per worker. The context is split across slots.",
+          "default": 1,
+          "min": 1,
+          "max": 4,
+          "advanced": true
+        }
+      },
+      {
+        "key": "MODEL_ALIAS",
+        "input": {
+          "name": "Model name",
+          "type": "string",
+          "description": "Model id reported by /v1/models.",
+          "default": "nemotron",
+          "advanced": true
+        }
+      },
+      {
+        "key": "LLAMA_API_KEY",
+        "input": {
+          "name": "API key (Pods only)",
+          "type": "string",
+          "description": "Leave empty on Serverless (RunPod's API key protects the endpoint). Set it when you deploy as a Pod, whose proxy URL is public.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "LLAMA_EXTRA_ARGS",
+        "input": {
+          "name": "Extra llama-server args",
+          "type": "string",
+          "description": "Appended to the llama-server command line.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "HF_TOKEN",
+        "input": {
+          "name": "Hugging Face token",
+          "type": "string",
+          "description": "Optional. Only needed for gated or private repos.",
+          "default": "",
+          "advanced": true
+        }
+      }
+    ]
+  }
+}

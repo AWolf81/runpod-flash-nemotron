@@ -3,4 +3,8 @@
 .webui_secret_key
 __pycache__/
 *.pyc
-.runpod/
+# Local RunPod/Flash state, except the Hub listing files.
+.runpod/*
+!.runpod/hub.json
+!.runpod/tests.json
+!.runpod/handler.py

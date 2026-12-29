@@ -346,6 +346,7 @@ async def chat_completions(
     response_format=None,
     tools=None,
     tool_choice=None,
+    chat_template_kwargs: dict = None,
 ):
     import asyncio
     import subprocess
@@ -404,6 +405,9 @@ async def chat_completions(
         payload["tools"] = tools
     if tool_choice is not None:
         payload["tool_choice"] = tool_choice
+    if chat_template_kwargs is not None:
+        # e.g. {"enable_thinking": false} — Nemotron's reasoning on/off switch.
+        payload["chat_template_kwargs"] = chat_template_kwargs
 
     # stream=True: proxied via StreamingResponse (FastAPI LB supports SSE pass-through)
     if stream:
