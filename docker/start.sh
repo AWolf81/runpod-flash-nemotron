@@ -170,9 +170,32 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
         hf_download "${VOL_DIR}"
         model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
         flock -u 9
+        MODEL_PATH=""   # verified on the volume: copy it to local disk below
     fi
 
-    if [[ -f "${VOL_DIR}/${MARKER_NAME}" ]]; then
+    if [[ ! -f "${VOL_DIR}/${MARKER_NAME}" ]]; then
+        # First start on this volume: download to the local disk (fast to load)
+        # and seed the volume in the background. If the size is unknown or the
+        # disk is too small, download to the volume and continue below.
+        size=$(python3 "${APP_DIR}/download.py" --size "${HF_REPO}" "${QUANT}" 2>/dev/null || echo 0)
+        [[ "${size}" =~ ^[0-9]+$ ]] || size=0
+        [[ "${size}" -gt 0 ]] || echo "WARNING: could not get the model size from Hugging Face"
+        if use_local && [[ "${size}" -gt 0 ]] && local_fits "${size}"; then
+            hf_download "${LOCAL_DIR}"; LOADED_FROM="local download"
+            if [[ "${SEED_VOLUME}" == "1" ]]; then
+                ( seed_volume || echo "WARNING: seeding the volume failed; the next worker downloads again" ) &
+                SEED_PID=$!
+            fi
+        else
+            exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
+            hf_download "${VOL_DIR}"
+            model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
+            flock -u 9
+            MODEL_PATH=""   # now on the volume: copy it to local disk below
+        fi
+    fi
+
+    if [[ -z "${MODEL_PATH}" && -f "${VOL_DIR}/${MARKER_NAME}" ]]; then
         # Model is on the volume.
         size=$(dir_bytes "${VOL_DIR}")
         if use_local && local_fits "${size}"; then
@@ -195,26 +218,11 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
         if [[ -z "${MODEL_PATH}" ]]; then
             MODEL_PATH="$(find_model "${VOL_DIR}")"; LOADED_FROM="volume"
         fi
-    else
-        # First start on this volume.
-        size=$(python3 "${APP_DIR}/download.py" --size "${HF_REPO}" "${QUANT}" 2>/dev/null || echo 0)
-        if use_local && [[ "${size}" -gt 0 ]] && local_fits "${size}"; then
-            hf_download "${LOCAL_DIR}"; LOADED_FROM="local download"
-            if [[ "${SEED_VOLUME}" == "1" ]]; then
-                ( seed_volume || echo "WARNING: seeding the volume failed; the next worker downloads again" ) &
-                SEED_PID=$!
-            fi
-        else
-            exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
-            hf_download "${VOL_DIR}"
-            model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
-            flock -u 9
-            LOADED_FROM="volume"
-        fi
     fi
 else
     # No volume: download straight to the local disk on every cold start.
     size=$(python3 "${APP_DIR}/download.py" --size "${HF_REPO}" "${QUANT}" 2>/dev/null || echo 0)
+    [[ "${size}" =~ ^[0-9]+$ ]] || size=0
     if [[ "${size}" -gt 0 ]] && ! local_fits "${size}"; then
         fail "container disk too small for ${QUANT} ($(gib "${size}")); raise containerDiskInGb or attach a volume"
     fi
