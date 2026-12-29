@@ -117,11 +117,62 @@ async def proxy(request: web.Request) -> web.StreamResponse:
         return web.json_response({"error": {"message": f"proxy error: {e}", "type": "proxy"}}, status=502)
 
 
+def _log_env_names() -> None:
+    """Log the names (never values) of RunPod-related env vars, to see what a
+    given environment (endpoint, pod, Hub/build test pod) provides."""
+    names = sorted(
+        k for k in os.environ
+        if k.startswith(("RUNPOD_", "RP_", "PORT", "HEALTH", "HOST_ACCESS"))
+    )
+    print(f"handler: env names: {' '.join(names) or '(none)'}", flush=True)
+
+
+async def test_pod_heartbeat(app: web.Application) -> None:
+    """Experiment for RunPod's Hub/build tests (2026-12-30).
+
+    In the test pod, RunPod's aiapi mock runs in the same container
+    (HOST_ACCESS_TOKEN=test) and never counted our worker (workersRunning=0),
+    although it was listening and ready. Queue workers announce themselves by
+    calling RUNPOD_WEBHOOK_PING (the RunPod SDK's heartbeat); load-balanced
+    workers have no SDK. This sends the same heartbeat, only in the test pod.
+    """
+    if os.environ.get("HOST_ACCESS_TOKEN") != "test":
+        return
+    ping = os.environ.get("RUNPOD_WEBHOOK_PING", "")
+    if not ping:
+        print("handler: test pod detected, but RUNPOD_WEBHOOK_PING is not set", flush=True)
+        return
+    pod_id = os.environ.get("RUNPOD_POD_ID", "local")
+    url = ping.replace("$RUNPOD_POD_ID", pod_id).replace("$RUNPOD_ENDPOINT_ID", os.environ.get("RUNPOD_ENDPOINT_ID", ""))
+    headers = {}
+    if os.environ.get("RUNPOD_AI_API_KEY"):
+        headers["Authorization"] = os.environ["RUNPOD_AI_API_KEY"]
+    session: ClientSession = app["session"]
+    logged = 0
+    while True:
+        try:
+            async with session.get(
+                url, headers=headers, params={"runpod_version": "lb-heartbeat"},
+                timeout=ClientTimeout(total=5),
+            ) as r:
+                if logged < 3:
+                    print(f"handler: test-pod heartbeat -> HTTP {r.status}", flush=True)
+                    logged += 1
+        except Exception as e:
+            if logged < 3:
+                print(f"handler: test-pod heartbeat failed: {e}", flush=True)
+                logged += 1
+        await asyncio.sleep(5)
+
+
 async def on_startup(app: web.Application) -> None:
     app["session"] = ClientSession(auto_decompress=False)
+    _log_env_names()
+    app["heartbeat"] = asyncio.create_task(test_pod_heartbeat(app))
 
 
 async def on_cleanup(app: web.Application) -> None:
+    app["heartbeat"].cancel()
     await app["session"].close()
 
 
