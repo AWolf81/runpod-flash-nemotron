@@ -133,10 +133,11 @@ def main() -> None:
     app.router.add_get("/health", health)
     app.router.add_route("*", "/{tail:.*}", proxy)
 
-    # Listen on PORT, PORT_HEALTH and EXTRA_PORTS (default 8000). RunPod's
-    # build-test environment never reached the worker on port 80 alone
-    # (2026-12-29, "healthChecker err: context deadline exceeded"); RunPod's
-    # own load-balancer examples listen on 8000. Extra listeners are harmless.
+    # Listen on PORT, PORT_HEALTH and EXTRA_PORTS. In RunPod's build/Hub test
+    # pod, RunPod's own load-balancer mock (aiapi) runs in the same container
+    # and already holds port 80 (2026-12-29: "bind on ('0.0.0.0', 80): address
+    # already in use" killed the handler, so tests never saw a worker).
+    # Ports that are taken are skipped; only if none can be bound do we fail.
     ports = {PORT, int(os.environ.get("PORT_HEALTH", PORT))}
     for p in os.environ.get("EXTRA_PORTS", "8000").replace(",", " ").split():
         if p.isdigit() and int(p) != LLAMA_PORT:
@@ -145,9 +146,16 @@ def main() -> None:
     async def serve() -> None:
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
+        bound = []
         for p in sorted(ports):
-            await web.TCPSite(runner, "0.0.0.0", p).start()
-        print(f"handler listening on ports {sorted(ports)}", flush=True)
+            try:
+                await web.TCPSite(runner, "0.0.0.0", p).start()
+                bound.append(p)
+            except OSError as e:
+                print(f"handler: port {p} not available ({e.strerror}), skipping", flush=True)
+        if not bound:
+            raise SystemExit(f"handler: could not bind any of the ports {sorted(ports)}")
+        print(f"handler listening on ports {bound}", flush=True)
         await asyncio.Event().wait()
 
     asyncio.run(serve())

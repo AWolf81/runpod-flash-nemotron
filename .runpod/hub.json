@@ -34,8 +34,6 @@
       }
     ],
     "env": [
-      { "key": "PORT", "value": "80" },
-      { "key": "PORT_HEALTH", "value": "80" },
       {
         "key": "HF_REPO",
         "input": {
