@@ -6,7 +6,7 @@
         "method": "GET",
         "path": "/v1/models"
       },
-      "timeout": 900000
+      "timeout": 600000
     },
     {
       "name": "chat_completion",
@@ -21,7 +21,7 @@
           "chat_template_kwargs": { "enable_thinking": false }
         }
       },
-      "timeout": 300000
+      "timeout": 120000
     }
   ],
   "config": {

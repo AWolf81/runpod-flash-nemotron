@@ -1,8 +1,13 @@
 # runpod-flash-nemotron
 
-Run NVIDIA Nemotron-3-Super-120B-A12B GGUF on RunPod Flash with a shared network volume and expose it as an OpenAI-compatible API for Claude Code, OpenCode, and Mistral Vibe.
+Run NVIDIA Nemotron Super 120B-A12B (GGUF, llama.cpp) on RunPod as an OpenAI-compatible API for Claude Code, OpenCode, and Mistral Vibe. Two ways to deploy:
 
-## Status
+- **RunPod Hub serverless template** (recommended): **Nemotron 3.5 Super** by default, Nemotron 3 Super as a preset; scales to zero, cold start 1–7 minutes. See [Deploy Without Flash](#deploy-without-flash-runpod-hub).
+- **RunPod Flash** (`nemotron.py`): Nemotron 3 Super with a shared network volume; the original setup, documented below.
+
+## Status (Flash deployment)
+
+This section is about the Flash setup in `nemotron.py`. The Hub template has its own measurements in [Deploy Without Flash](#deploy-without-flash-runpod-hub); it is not tied to one datacenter and its cold starts are more predictable (1–7 minutes).
 
 **Personal use / experimentation.** This works well as a private coding assistant for a single developer — inference quality and speed are production-grade (81 tok/s, 3.67s latency). The *deployment* is not.
 
