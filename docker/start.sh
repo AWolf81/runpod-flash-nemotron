@@ -31,8 +31,8 @@ LLAMA_API_KEY="${LLAMA_API_KEY:-}"
 MODEL_SOURCE="${MODEL_SOURCE:-auto}"      # auto | volume | hf
 LOCAL_COPY="${LOCAL_COPY:-auto}"          # auto | 1 | 0  (use the local container disk)
 LOCAL_ROOT="${LOCAL_ROOT:-/local-models}" # on the container disk
-COPY_STREAMS="${COPY_STREAMS:-1}"         # readers per file for volume -> local (all files run at once)
-COPY_BS_MB="${COPY_BS_MB:-8}"             # read size per call; 64 MiB x 8 streams failed with ENOMEM on the global volume
+COPY_BS_MB="${COPY_BS_MB:-8}"             # volume -> local read size; one reader per file, all files at once
+                                          # (8 readers x 64 MiB per file failed with ENOMEM on the global volume)
 SEED_VOLUME="${SEED_VOLUME:-1}"           # copy a fresh download to the volume in the background
 PRELOAD="${PRELOAD:-1}"                   # only used when loading straight from the volume
 export PORT="${PORT:-80}"
@@ -99,36 +99,68 @@ hf_download() {
     [[ -f "${MODEL_PATH}" ]] || fail "model download failed (repo=${HF_REPO} quant=${QUANT})"
 }
 
-# Copy every model file in $1 to $2 (same relative paths). All files at once,
-# $3 readers per file (default COPY_STREAMS), $4 MiB per read (default COPY_BS_MB).
-# Measured on the global volume (fuseblk): one sequential reader per file is
-# fast (~400 MB/s for a checksum pass); 8 readers x 64 MiB failed with
-# "Cannot allocate memory" from the FUSE client.
-parallel_copy() {
-    local src="$1" dst="$2" streams="${3:-${COPY_STREAMS}}" bs_mb="${4:-${COPY_BS_MB}}"
-    local pids=() f rel out size blocks per i bs=$(( ${4:-${COPY_BS_MB}} * 1048576 ))
-    while read -r f; do
-        rel="${f#"${src}"/}"
-        out="${dst}/${rel}"
-        mkdir -p "$(dirname "${out}")"
-        size=$(stat -c %s "$f")
-        truncate -s "${size}" "${out}" || return 1
-        blocks=$(( (size + bs - 1) / bs ))
-        per=$(( (blocks + streams - 1) / streams ))
-        for (( i = 0; i < streams; i++ )); do
-            (( i * per < blocks )) || break
-            dd if="$f" of="${out}" bs="${bs_mb}M" skip=$(( i * per )) seek=$(( i * per )) count="${per}" \
-               iflag=fullblock conv=notrunc,nocreat status=none &
-            pids+=($!)
-        done
-    done < <(model_files "${src}")
-    local rc=0 p
+# ── Volume marker ────────────────────────────────────────────────────────────
+# ${VOL_DIR}/.complete lists "<bytes> <relative path>" for every model file.
+# It is the source of truth for later workers: on the global volume (fuseblk)
+# a fresh host can see a stale directory listing for files another host just
+# wrote (2026-12-29: first copy saw 46.5 of 78 GiB), so never rely on `find`
+# there. Older markers list only paths; sizes are then taken with stat.
+
+# write_marker <dir with the authoritative files>
+write_marker() {
+    local src="$1" f
+    model_files "${src}" | while read -r f; do
+        printf '%s %s\n' "$(stat -c %s "$f")" "${f#"${src}"/}"
+    done > "${VOL_DIR}/${MARKER_NAME}.tmp-${HOSTNAME:-$$}" \
+      && mv -f "${VOL_DIR}/${MARKER_NAME}.tmp-${HOSTNAME:-$$}" "${VOL_DIR}/${MARKER_NAME}"
+}
+
+# Print "<bytes> <relative path>" for the files on the volume, from the marker.
+vol_list() {
+    local a b
+    while read -r a b; do
+        [[ -z "$a" ]] && continue
+        if [[ -z "$b" ]]; then          # old marker: path only
+            printf '%s %s\n' "$(stat -c %s "${VOL_DIR}/$a" 2>/dev/null || echo 0)" "$a"
+        else
+            printf '%s %s\n' "$a" "$b"
+        fi
+    done < "${VOL_DIR}/${MARKER_NAME}"
+}
+vol_bytes() { vol_list | awk '{t += $1} END {print t + 0}'; }
+
+# copy_one <src file> <dst file> <expected bytes> <MiB per read>
+# Sequential read to EOF, then size check. On the FUSE volume a file another
+# host just wrote can look short/missing for a moment: wait and try again.
+copy_one() {
+    local src="$1" dst="$2" want="$3" bs_mb="$4" try got
+    mkdir -p "$(dirname "${dst}")"
+    for try in 1 2 3; do
+        if [[ "$(stat -c %s "${src}" 2>/dev/null)" == "${want}" ]]; then
+            dd if="${src}" of="${dst}" bs="${bs_mb}M" iflag=fullblock status=none
+            got=$(stat -c %s "${dst}" 2>/dev/null || echo 0)
+            [[ "${got}" == "${want}" ]] && return 0
+            echo "    ${src##*/}: copied ${got} of ${want} bytes (try ${try})"
+        else
+            echo "    ${src##*/}: volume shows $(stat -c %s "${src}" 2>/dev/null || echo missing), expected ${want} (try ${try})"
+        fi
+        sleep $(( try * 10 ))
+        ls "$(dirname "${src}")" >/dev/null 2>&1   # nudge the directory listing
+    done
+    return 1
+}
+
+# Copy the model from the volume to $1: one sequential reader per file, all
+# files at once. Measured on the global volume: ~300-400 MB/s per reader;
+# parallel 64 MiB readers per file failed with "Cannot allocate memory".
+copy_from_volume() {
+    local dst="$1" bs_mb="${2:-${COPY_BS_MB}}" pids=() sz rel rc=0 p
+    while read -r sz rel; do
+        copy_one "${VOL_DIR}/${rel}" "${dst}/${rel}" "${sz}" "${bs_mb}" &
+        pids+=($!)
+    done < <(vol_list)
+    [[ ${#pids[@]} -gt 0 ]] || return 1
     for p in "${pids[@]}"; do wait "$p" || rc=1; done
-    # Verify sizes.
-    while read -r f; do
-        rel="${f#"${src}"/}"
-        [[ "$(stat -c %s "$f")" == "$(stat -c %s "${dst}/${rel}" 2>/dev/null)" ]] || rc=1
-    done < <(model_files "${src}")
     return "${rc}"
 }
 
@@ -143,7 +175,7 @@ seed_volume() {
         tmp="${VOL_DIR}/${rel}.partial-${HOSTNAME:-$$}"
         cp "$f" "${tmp}" && mv -f "${tmp}" "${VOL_DIR}/${rel}" || { rm -f "${tmp}"; return 1; }
     done < <(model_files "${LOCAL_DIR}")
-    model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
+    write_marker "${LOCAL_DIR}"     # sizes from the local files, which are complete
     echo "==> volume seeded: ${VOL_DIR}"
 }
 
@@ -168,7 +200,7 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
     if [[ ! -f "${VOL_DIR}/${MARKER_NAME}" && -n "$(find_model "${VOL_DIR}")" ]]; then
         exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
         hf_download "${VOL_DIR}"
-        model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
+        write_marker "${VOL_DIR}"
         flock -u 9
         MODEL_PATH=""   # verified on the volume: copy it to local disk below
     fi
@@ -189,7 +221,7 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
         else
             exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
             hf_download "${VOL_DIR}"
-            model_files "${VOL_DIR}" | sed "s|^${VOL_DIR}/||" > "${VOL_DIR}/${MARKER_NAME}"
+            write_marker "${VOL_DIR}"
             flock -u 9
             MODEL_PATH=""   # now on the volume: copy it to local disk below
         fi
@@ -197,17 +229,20 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
 
     if [[ -z "${MODEL_PATH}" && -f "${VOL_DIR}/${MARKER_NAME}" ]]; then
         # Model is on the volume.
-        size=$(dir_bytes "${VOL_DIR}")
+        size=$(vol_bytes)
+        # First shard per the marker (the directory listing may be stale).
+        first_rel=$(vol_list | awk '$2 ~ /-00001-of-/ {print $2; f=1; exit} NR==1 {x=$2} END {if (!f) print x}')
         if use_local && local_fits "${size}"; then
-            status "copying model from volume to local disk (${COPY_STREAMS} reader(s) per file, ${COPY_BS_MB} MiB reads)"
-            if parallel_copy "${VOL_DIR}" "${LOCAL_DIR}"; then
-                MODEL_PATH="$(find_model "${LOCAL_DIR}")"; LOADED_FROM="local copy of volume"
+            status "copying model from volume to local disk ($(vol_list | wc -l) files, 1 reader each, ${COPY_BS_MB} MiB reads)"
+            if copy_from_volume "${LOCAL_DIR}"; then
+                MODEL_PATH="${LOCAL_DIR}/${first_rel}"; LOADED_FROM="local copy of volume"
             else
-                # Retry once, as gently as possible, before the slow path.
-                status "copy failed, retrying with 1 reader per file and 1 MiB reads"
+                # Retry once with small reads before the slow path. copy_one
+                # skips nothing, so start clean.
+                status "copy failed, retrying with 1 MiB reads"
                 rm -rf "${LOCAL_DIR}"
-                if parallel_copy "${VOL_DIR}" "${LOCAL_DIR}" 1 1; then
-                    MODEL_PATH="$(find_model "${LOCAL_DIR}")"; LOADED_FROM="local copy of volume"
+                if copy_from_volume "${LOCAL_DIR}" 1; then
+                    MODEL_PATH="${LOCAL_DIR}/${first_rel}"; LOADED_FROM="local copy of volume"
                 else
                     echo "WARNING: local copy failed twice, loading from the volume instead"
                     rm -rf "${LOCAL_DIR}"
@@ -216,7 +251,7 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
             [[ -n "${MODEL_PATH}" ]] && status "copy done"
         fi
         if [[ -z "${MODEL_PATH}" ]]; then
-            MODEL_PATH="$(find_model "${VOL_DIR}")"; LOADED_FROM="volume"
+            MODEL_PATH="${VOL_DIR}/${first_rel}"; LOADED_FROM="volume"
         fi
     fi
 else
