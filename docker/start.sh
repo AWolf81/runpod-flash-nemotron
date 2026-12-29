@@ -38,12 +38,15 @@ PRELOAD="${PRELOAD:-1}"                   # only used when loading straight from
 export PORT="${PORT:-80}"
 export LLAMA_PORT="${LLAMA_PORT:-8081}"
 export STATUS_FILE="${STATUS_FILE:-/tmp/nemotron-status}"
+export VOLUME_STATUS_FILE="${VOLUME_STATUS_FILE:-/tmp/nemotron-volume-status}"
 
 LLAMA_BIN="${LLAMA_BIN:-/app/llama-server}"
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 T0=$(date +%s)
 
 status() { echo "$*" > "${STATUS_FILE}"; echo "==> [$(( $(date +%s) - T0 ))s] $*"; }
+# Volume state for GET /health: none | ready | seeding | seeded | seed failed | not seeded
+vol_status() { echo "$*" > "${VOLUME_STATUS_FILE}"; }
 gib() { awk -v b="$1" 'BEGIN{printf "%.1f GiB", b/1073741824}'; }
 
 # First shard (or the single file) of the quant in a directory.
@@ -176,7 +179,8 @@ seed_volume() {
         cp "$f" "${tmp}" && mv -f "${tmp}" "${VOL_DIR}/${rel}" || { rm -f "${tmp}"; return 1; }
     done < <(model_files "${LOCAL_DIR}")
     write_marker "${LOCAL_DIR}"     # sizes from the local files, which are complete
-    echo "==> volume seeded: ${VOL_DIR}"
+    vol_status "seeded"
+    echo "==> [$(( $(date +%s) - T0 ))s] volume seeded: ${VOL_DIR}"
 }
 
 # ── 2. Get the model ─────────────────────────────────────────────────────────
@@ -215,8 +219,11 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
         if use_local && [[ "${size}" -gt 0 ]] && local_fits "${size}"; then
             hf_download "${LOCAL_DIR}"; LOADED_FROM="local download"
             if [[ "${SEED_VOLUME}" == "1" ]]; then
-                ( seed_volume || echo "WARNING: seeding the volume failed; the next worker downloads again" ) &
+                vol_status "seeding"
+                ( seed_volume || { vol_status "seed failed"; echo "WARNING: seeding the volume failed; the next worker downloads again"; } ) &
                 SEED_PID=$!
+            else
+                vol_status "not seeded"
             fi
         else
             exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
@@ -229,6 +236,7 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
 
     if [[ -z "${MODEL_PATH}" && -f "${VOL_DIR}/${MARKER_NAME}" ]]; then
         # Model is on the volume.
+        vol_status "ready"
         size=$(vol_bytes)
         # First shard per the marker (the directory listing may be stale).
         first_rel=$(vol_list | awk '$2 ~ /-00001-of-/ {print $2; f=1; exit} NR==1 {x=$2} END {if (!f) print x}')
@@ -256,6 +264,7 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
     fi
 else
     # No volume: download straight to the local disk on every cold start.
+    vol_status "none"
     size=$(python3 "${APP_DIR}/download.py" --size "${HF_REPO}" "${QUANT}" 2>/dev/null || echo 0)
     [[ "${size}" =~ ^[0-9]+$ ]] || size=0
     if [[ "${size}" -gt 0 ]] && ! local_fits "${size}"; then

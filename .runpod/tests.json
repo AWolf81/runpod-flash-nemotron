@@ -27,12 +27,11 @@
   "config": {
     "gpuTypeId": "NVIDIA GeForce RTX 4090",
     "gpuCount": 1,
-    "allowedCudaVersions": ["12.8", "12.9", "13.0"],
+    "allowedCudaVersions": ["12.8", "12.9", "13.0", "13.1", "13.2"],
     "env": [
       { "key": "HF_REPO", "value": "unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF" },
       { "key": "QUANT", "value": "Q4_K_M" },
-      { "key": "LLAMA_CTX_SIZE", "value": "8192" },
-      { "key": "PRELOAD", "value": "0" }
+      { "key": "LLAMA_CTX_SIZE", "value": "8192" }
     ]
   }
 }

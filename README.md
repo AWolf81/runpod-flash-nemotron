@@ -12,7 +12,7 @@ What's missing before this could serve production traffic:
 |-----|--------|
 | ~~No streaming (SSE)~~ | SSE streaming now supported via `StreamingResponse` — Claude Code and OpenCode stream by default |
 | Cold-start variance (00:22–08:12 in latest logs) | Unacceptable SLA for any user-facing product |
-| Concurrency not fully production-validated | `p2/ctx100k` is benchmarked on 1 worker (HumanEval pass@1 **57.9% on full 164 problems**, 78.9 tok/s avg), but 2-worker autoscale behavior is still variable/throttled; treat multi-worker throughput as experimental. See [docs/benchmarks/humaneval-summary.md](docs/benchmarks/humaneval-summary.md). |
+| Concurrency not fully production-validated | Benchmarked on 1 worker (HumanEval pass@1 **94.5%** reasoning off / **97.0%** reasoning on, full 164 problems, `UD-Q4_K_XL`; the earlier 57.9% came from a benchmark script that cut reasoning off at 512 tokens), but 2-worker autoscale behavior is still variable/throttled; treat multi-worker throughput as experimental. See [docs/benchmarks/humaneval-summary.md](docs/benchmarks/humaneval-summary.md). |
 | EU-RO-1 datacenter only | No region failover; high latency from outside Europe |
 | No rate limiting or cost caps | A single runaway loop can run up an unbounded GPU bill |
 
@@ -29,13 +29,40 @@ The same model is also packaged as a RunPod Hub listing: a Docker image ([Docker
 |---|---|
 | GPU | 1× RTX PRO 6000 (96 GB) |
 | Model | `unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF`, `UD-Q4_K_XL` (~84 GB); `UD-IQ4_XS` (~65 GB) as a preset |
-| Storage | **Container disk at least 110 GB**: the model is always loaded from the worker's local disk. Optionally attach a volume of at least 100 GB (Serverless: `/runpod-volume`, Pod: `/workspace`): the first start downloads from Hugging Face to the local disk and copies the model to the volume in the background; later starts copy it from the volume in parallel. Without a volume, every cold start downloads ~84 GB from Hugging Face. |
-| Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1` |
+| Container disk | **100 GB.** The model is always loaded from the worker's local disk. |
+| Volume | Optional, at least 100 GB (Serverless: `/runpod-volume`, Pod: `/workspace`); a global volume works. See [Cold starts](#cold-starts-hub-image). |
+| Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1`. The model was trained on 1M tokens (`n_ctx_train: 1048576`); 131072 is this template's default, not the model's limit. |
 | API | OpenAI-compatible: `https://<ENDPOINT_ID>.api.runpod.ai/v1/chat/completions` with your RunPod API key. Model id: `nemotron` (`MODEL_ALIAS`). |
-| Reasoning | On by default. Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`. |
+| Reasoning | On by default (returned separately as `reasoning_content`). Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`. |
 | Pods | Set `LLAMA_API_KEY`: a pod's proxy URL is public. |
 
-All settings are environment variables; see [.runpod/hub.json](.runpod/hub.json) and the top of [docker/start.sh](docker/start.sh). `GET /ping` returns 204 while the model downloads or loads and 200 when it is ready; `GET /health` shows the current step.
+All settings are environment variables; see [.runpod/hub.json](.runpod/hub.json) and the top of [docker/start.sh](docker/start.sh).
+
+### Measured (2026-12-29, RTX PRO 6000, `UD-Q4_K_XL`)
+
+| | Result |
+|---|---|
+| Generation | ~92 tok/s (llama.cpp timings, single request) |
+| HumanEval pass@1, reasoning off | **94.5%** (155/164), 2.2 s per task |
+| HumanEval pass@1, reasoning on | **97.0%** (159/164), 9.4 s per task |
+
+Details and raw results: [docs/benchmarks/humaneval-summary.md](docs/benchmarks/humaneval-summary.md).
+
+### Cold starts (Hub image)
+
+| Start | What happens | Worker start → ready |
+|---|---|---|
+| First start, empty volume (or no volume) | Download from Hugging Face straight to the local disk, load. With a volume, the model is then copied to the volume **in the background** (~8 min on a global volume). | ~2 min on a fast host |
+| Later starts, model on the volume | Copy volume → local disk (one sequential reader per file, ~450 MB/s), load | **3–4 min** (copy ~170 s, load 10–50 s) |
+
+Add 0–3 min before the worker starts while RunPod finds a GPU and pulls the image: from a client's point of view a cold start usually takes **3–7 minutes**. FlashBoot (on by default) can resume a paused worker much faster, but is not guaranteed.
+
+While a worker starts, RunPod's gateway holds requests (clients see a wait or a timeout, not an error page). Once it is up:
+
+- `GET /ping`: 200 when ready (RunPod's health check; 204 while loading).
+- `GET /health`: `{"status": "ready", "volume": "..."}`. `volume` is `seeding` while a first-start worker still copies the model to the volume. **Keep it running until `seeded`**, otherwise the next worker downloads again. Other values: `ready` (copied from the volume), `seeded`, `seed failed`, `none` (no volume).
+
+Why not load straight from the volume: RunPod's global volume is a FUSE filesystem (`fuseblk`) that keeps nothing in the page cache, so llama.cpp's memory-mapped load read it at ~100 MB/s (~20 min for this model). Large sequential reads are fast; that is what the copy uses.
 
 ## What You Get
 
@@ -393,7 +420,7 @@ Default: `--ctx-size 32768`, all layers on GPU.
 
 **Minimum RAM:** 128 GB. The 84 GB GGUF is `mmap`'d, so the kernel keeps a full copy in system RAM as page cache alongside the VRAM copy (~84 GB page cache + OS overhead). 64 GB is not enough.
 
-**Maximum context: 131072 (128k tokens)** — the model's trained limit. On 96 GB VRAM + 128 GB RAM you hit the model ceiling, not a hardware limit. The KV cache is small because only 8 of the layers are full attention; the rest are Mamba2 SSM with fixed-size recurrent state (~659 MiB regardless of context length). At 128k ctx the KV cache is ~781 MiB in VRAM, leaving ~31 GB headroom.
+**Tested context: 131072 (128k tokens).** This is not the model's limit: llama.cpp reports `n_ctx_train: 1048576` (1M tokens) for this GGUF. Larger contexts are untested here. The KV cache is small because only 8 of the layers are full attention; the rest are Mamba2 SSM with fixed-size recurrent state (~659 MiB regardless of context length). At 128k ctx the KV cache is ~781 MiB in VRAM, leaving ~31 GB headroom.
 
 For 128k context:
 

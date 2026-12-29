@@ -1,15 +1,15 @@
 {
   "title": "Nemotron Super 120B (llama.cpp, OpenAI API)",
-  "description": "NVIDIA Nemotron Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL) on llama.cpp's llama-server with an OpenAI-compatible API. One RTX PRO 6000 (96 GB). Use a container disk of at least 110 GB; optionally attach a volume of at least 100 GB so the ~84 GB model is downloaded from Hugging Face only once. Community project, not affiliated with NVIDIA or RunPod.",
+  "description": "NVIDIA Nemotron 3 Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL) on llama.cpp's llama-server with an OpenAI-compatible API and streaming. One RTX PRO 6000 (96 GB), ~92 tok/s, 128k context, reasoning on/off per request. HumanEval pass@1 94.5% (reasoning off) / 97.0% (reasoning on). Cold start usually 3-7 min: the model loads from the worker's local disk (100 GB container disk); attach an optional volume (100 GB+, a global volume works) so the ~84 GB model is downloaded from Hugging Face only once. Community project, not affiliated with NVIDIA or RunPod.",
   "type": "serverless",
   "category": "language",
   "config": {
     "runsOn": "GPU",
     "endpointType": "LB",
-    "containerDiskInGb": 110,
+    "containerDiskInGb": 100,
     "gpuCount": 1,
     "gpuIds": "BLACKWELL_96",
-    "allowedCudaVersions": ["12.8", "12.9", "13.0"],
+    "allowedCudaVersions": ["12.8", "12.9", "13.0", "13.1", "13.2"],
     "presets": [
       {
         "name": "Nemotron 3 Super - UD-Q4_K_XL (default)",

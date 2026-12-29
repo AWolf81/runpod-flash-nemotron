@@ -8,7 +8,9 @@ copies it into the image; docker/start.sh runs it.
 - GET /ping  : 200 when llama-server is ready, 204 while the model downloads
                or loads (RunPod LB treats 204 as "initializing"; any other
                code would mark the worker unhealthy).
-- GET /health: JSON with the current startup step (503 until ready).
+- GET /health: JSON with the current startup step (503 until ready) and the
+               volume state ("volume": "seeding" while this worker still
+               copies the model to the volume for later workers).
 - everything else is streamed through to llama-server on 127.0.0.1:$LLAMA_PORT
   (SSE streaming included). While the model is not ready, API calls get a
   503 with a readable status instead of a connection error.
@@ -24,6 +26,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 PORT = int(os.environ.get("PORT", "80"))
 LLAMA_PORT = int(os.environ.get("LLAMA_PORT", "8081"))
 STATUS_FILE = os.environ.get("STATUS_FILE", "/tmp/nemotron-status")
+VOLUME_STATUS_FILE = os.environ.get("VOLUME_STATUS_FILE", "/tmp/nemotron-volume-status")
 UPSTREAM = f"http://127.0.0.1:{LLAMA_PORT}"
 
 HOP_BY_HOP = {
@@ -32,12 +35,23 @@ HOP_BY_HOP = {
 }
 
 
-def status_text() -> str:
+def _read(path: str, default: str) -> str:
     try:
-        with open(STATUS_FILE) as f:
-            return f.read().strip() or "starting"
+        with open(path) as f:
+            return f.read().strip() or default
     except OSError:
-        return "starting"
+        return default
+
+
+def status_text() -> str:
+    return _read(STATUS_FILE, "starting")
+
+
+def volume_text() -> str:
+    """none | seeding | seeded | ready | seed failed — see docker/start.sh.
+    "seeding" means this worker is still copying the model to the volume:
+    stopping it now makes the next worker download again."""
+    return _read(VOLUME_STATUS_FILE, "unknown")
 
 
 async def llama_ready(session: ClientSession) -> bool:
@@ -58,7 +72,7 @@ async def ping(request: web.Request) -> web.Response:
 async def health(request: web.Request) -> web.Response:
     ready = await llama_ready(request.app["session"])
     return web.json_response(
-        {"status": "ready" if ready else status_text()},
+        {"status": "ready" if ready else status_text(), "volume": volume_text()},
         status=200 if ready else 503,
     )
 
