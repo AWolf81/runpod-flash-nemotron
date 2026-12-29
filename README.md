@@ -71,6 +71,29 @@ While a worker starts, RunPod's gateway holds requests (clients see a wait or a 
 
 Why not load straight from the volume: RunPod's global volume is a FUSE filesystem (`fuseblk`) that keeps nothing in the page cache, so llama.cpp's memory-mapped load read it at ~100 MB/s (~20 min for this model). Large sequential reads are fast; that is what the copy uses.
 
+### Test your endpoint
+
+The first request starts a worker; until it is ready, RunPod holds requests (expect a wait or a timeout on the first call, see [Cold starts](#cold-starts-hub-image)).
+
+```bash
+export RUNPOD_API_KEY=rp_...            # or: read -rsp "Key: " RUNPOD_API_KEY; export RUNPOD_API_KEY
+EP=https://<ENDPOINT_ID>.api.runpod.ai
+
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" $EP/ping      # 200 when ready
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" $EP/health    # {"status": "ready", "volume": "..."}
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" $EP/v1/models
+
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" -H "Content-Type: application/json" \
+  $EP/v1/chat/completions -d '{
+    "model": "nemotron",
+    "messages": [{"role": "user", "content": "Write a Python one-liner to reverse a string."}],
+    "max_tokens": 200,
+    "chat_template_kwargs": {"enable_thinking": false}
+  }'
+```
+
+Drop `chat_template_kwargs` to get reasoning (returned as `reasoning_content`); add `"stream": true` for server-sent events. With the repo checked out, `scripts/hub.sh check` runs all of this in one go.
+
 ### Daily use (Hub endpoint)
 
 Put the endpoint ID next to your key in `.env` (both optional; the script asks otherwise, without echoing the key):
