@@ -1,6 +1,6 @@
 {
   "title": "Nemotron Super 120B (llama.cpp, OpenAI API)",
-  "description": "NVIDIA Nemotron 3 Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL) on llama.cpp's llama-server with an OpenAI-compatible API and streaming. One RTX PRO 6000 (96 GB), ~92 tok/s, 128k context, reasoning on/off per request. HumanEval pass@1 94.5% (reasoning off) / 97.0% (reasoning on). Cold start usually 3-7 min: the model loads from the worker's local disk (100 GB container disk); attach an optional volume (100 GB+, a global volume works) so the ~84 GB model is downloaded from Hugging Face only once. Community project, not affiliated with NVIDIA or RunPod.",
+  "description": "NVIDIA Nemotron 3.5 Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL, text only) on llama.cpp's llama-server with an OpenAI-compatible API and streaming. One RTX PRO 6000 (96 GB), ~92 tok/s, 128k context, reasoning on/off per request. HumanEval pass@1 96.3% (reasoning off) / 98.2% (reasoning on). Nemotron 3 Super as a preset. Cold start usually 1-7 min: the model loads from the worker's local disk (100 GB container disk); attach an optional volume (100 GB+, a global volume works) so the ~87 GB model is downloaded from Hugging Face only once. Community project, not affiliated with NVIDIA or RunPod.",
   "type": "serverless",
   "category": "language",
   "config": {
@@ -12,7 +12,14 @@
     "allowedCudaVersions": ["12.8", "12.9", "13.0", "13.1", "13.2"],
     "presets": [
       {
-        "name": "Nemotron 3 Super - UD-Q4_K_XL (default)",
+        "name": "Nemotron 3.5 Super - UD-Q4_K_XL (default)",
+        "defaults": {
+          "HF_REPO": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+          "QUANT": "UD-Q4_K_XL"
+        }
+      },
+      {
+        "name": "Nemotron 3 Super - UD-Q4_K_XL",
         "defaults": {
           "HF_REPO": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
           "QUANT": "UD-Q4_K_XL"
@@ -27,13 +34,15 @@
       }
     ],
     "env": [
+      { "key": "PORT", "value": "80" },
+      { "key": "PORT_HEALTH", "value": "80" },
       {
         "key": "HF_REPO",
         "input": {
           "name": "Hugging Face GGUF repo",
           "type": "string",
-          "description": "Repo with the GGUF files.",
-          "default": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+          "description": "Repo with the GGUF files. Default: Nemotron 3.5 Super; unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF for Nemotron 3 Super.",
+          "default": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
           "advanced": true
         }
       },
@@ -42,11 +51,11 @@
         "input": {
           "name": "Quant",
           "type": "string",
-          "description": "Quant to download and serve. UD-Q4_K_XL: ~84 GB, higher precision. UD-IQ4_XS: ~65 GB, faster cold start.",
+          "description": "Quant to download and serve. UD-Q4_K_XL: ~87 GB (3.5 Super) / ~84 GB (3 Super). UD-IQ4_XS (~65 GB) exists for Nemotron 3 Super only.",
           "default": "UD-Q4_K_XL",
           "options": [
-            { "label": "UD-Q4_K_XL (~84 GB)", "value": "UD-Q4_K_XL" },
-            { "label": "UD-IQ4_XS (~65 GB)", "value": "UD-IQ4_XS" }
+            { "label": "UD-Q4_K_XL", "value": "UD-Q4_K_XL" },
+            { "label": "UD-IQ4_XS (Nemotron 3 Super only)", "value": "UD-IQ4_XS" }
           ]
         }
       },

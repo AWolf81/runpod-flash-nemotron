@@ -28,7 +28,7 @@ The same model is also packaged as a RunPod Hub listing: a Docker image ([Docker
 | Setting | Value |
 |---|---|
 | GPU | 1× RTX PRO 6000 (96 GB) |
-| Model | `unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF`, `UD-Q4_K_XL` (~84 GB); `UD-IQ4_XS` (~65 GB) as a preset |
+| Model | **Nemotron 3.5 Super** (`unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF`, `UD-Q4_K_XL`, ~87 GB), text only: the vision projector is not loaded, and llama.cpp skips the model's multi-token-prediction layer. Presets: Nemotron 3 Super `UD-Q4_K_XL` (~84 GB) and `UD-IQ4_XS` (~65 GB). |
 | Container disk | **100 GB.** The model is always loaded from the worker's local disk. |
 | Volume | Optional, at least 100 GB (Serverless: `/runpod-volume`, Pod: `/workspace`); a global volume works. See [Cold starts](#cold-starts-hub-image). |
 | Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1`. The model was trained on 1M tokens (`n_ctx_train: 1048576`); 131072 is this template's default, not the model's limit. |
@@ -40,11 +40,13 @@ All settings are environment variables; see [.runpod/hub.json](.runpod/hub.json)
 
 ### Measured (2026-12-29, RTX PRO 6000, `UD-Q4_K_XL`)
 
-| | Result |
-|---|---|
-| Generation | ~92 tok/s (llama.cpp timings, single request) |
-| HumanEval pass@1, reasoning off | **94.5%** (155/164), 2.2 s per task |
-| HumanEval pass@1, reasoning on | **97.0%** (159/164), 9.4 s per task |
+| | Nemotron 3.5 Super (default) | Nemotron 3 Super |
+|---|---|---|
+| Generation (llama.cpp timings, single request) | ~92 tok/s | ~92 tok/s |
+| HumanEval pass@1, reasoning off (1024 tokens) | **96.3%** (158/164), 2.2 s per task | 94.5% (155/164), 2.2 s per task |
+| HumanEval pass@1, reasoning on (8192 tokens) | **98.2%** (161/164), 12.3 s per task | 97.0% (159/164), 9.4 s per task |
+
+With reasoning on, all three Nemotron 3.5 failures hit the 8192-token limit (two runaway reasoning traces, one cut-off answer); none was a wrong answer.
 
 Details and raw results: [docs/benchmarks/humaneval-summary.md](docs/benchmarks/humaneval-summary.md).
 
@@ -52,10 +54,10 @@ Details and raw results: [docs/benchmarks/humaneval-summary.md](docs/benchmarks/
 
 | Start | What happens | Worker start → ready |
 |---|---|---|
-| First start, empty volume (or no volume) | Download from Hugging Face straight to the local disk, load. With a volume, the model is then copied to the volume **in the background** (~8 min on a global volume). | ~2 min on a fast host |
+| First start, empty volume (or no volume) | Download from Hugging Face straight to the local disk, load. With a volume, the model is then copied to the volume **in the background** (~8 min on a global volume). | 1–2 min on a fast host (Nemotron 3.5: 87 GB in 44 s, ready after 55 s) |
 | Later starts, model on the volume | Copy volume → local disk (one sequential reader per file, ~450 MB/s), load | **3–4 min** (copy ~170 s, load 10–50 s) |
 
-Add 0–3 min before the worker starts while RunPod finds a GPU and pulls the image: from a client's point of view a cold start usually takes **3–7 minutes**. FlashBoot (on by default) can resume a paused worker much faster, but is not guaranteed.
+Add 0–3 min before the worker starts while RunPod finds a GPU and pulls the image: from a client's point of view a cold start usually takes **1–7 minutes**. The Hugging Face download was faster than the copy from a global volume in our tests, so a volume mainly protects against slow or unavailable downloads; it is optional. FlashBoot (on by default) can resume a paused worker much faster, but is not guaranteed.
 
 While a worker starts, RunPod's gateway holds requests (clients see a wait or a timeout, not an error page). Once it is up:
 
@@ -63,6 +65,40 @@ While a worker starts, RunPod's gateway holds requests (clients see a wait or a 
 - `GET /health`: `{"status": "ready", "volume": "..."}`. `volume` is `seeding` while a first-start worker still copies the model to the volume. **Keep it running until `seeded`**, otherwise the next worker downloads again. Other values: `ready` (copied from the volume), `seeded`, `seed failed`, `none` (no volume).
 
 Why not load straight from the volume: RunPod's global volume is a FUSE filesystem (`fuseblk`) that keeps nothing in the page cache, so llama.cpp's memory-mapped load read it at ~100 MB/s (~20 min for this model). Large sequential reads are fast; that is what the copy uses.
+
+### Daily use (Hub endpoint)
+
+Put the endpoint ID next to your key in `.env` (both optional; the script asks otherwise, without echoing the key):
+
+```bash
+RUNPOD_API_KEY=rp_...        # a key that may call the endpoint is enough
+HUB_ENDPOINT_ID=<endpoint-id>
+```
+
+| Command | What it does |
+|---|---|
+| `scripts/hub.sh wait` | Start a worker if none runs and wait until it is ready (beeps). Use it to warm up before you start working. |
+| `scripts/hub.sh poll` | Show `/ping` + `/health` every 15 s with elapsed time (Ctrl+C to stop). |
+| `scripts/hub.sh check` | Smoke test: model info, reasoning off, reasoning on, streaming. |
+| `scripts/hub.sh seeded` | After a first start: keep the worker busy until the volume is seeded. |
+| `scripts/hub.sh health` | One `/health` call. |
+
+There is no need to keep a worker running: a cold start takes 3–7 minutes and the endpoint's **idle timeout** decides how long a worker stays after the last request. Recommended endpoint settings:
+
+| Setting | Value | Why |
+|---|---|---|
+| Active (min) workers | 0 | An active worker bills around the clock. |
+| Max workers | 1 | `LLAMA_PARALLEL=1` serves one request at a time. |
+| Idle timeout | 600–1800 s | Longer = fewer cold starts after breaks, but up to that long idle billing after the last request. |
+| Initialization timeout | 1800 s or more | A first start downloads ~84 GB; a shorter limit can restart the worker mid-download. |
+| FlashBoot | on | Can resume a paused worker in seconds; free, not guaranteed. |
+| Expose HTTP ports | 80 | The proxy and `/ping` listen there. |
+
+If you prefer a worker that stays up until you stop it, `warmup.sh` works for this endpoint too (it needs a key that may edit the endpoint, e.g. the one used for `flash deploy`):
+
+```bash
+WARMUP_MAX_WORKERS=1 WARMUP_EXIT_MAX_WORKERS=1 bash warmup.sh <endpoint-id>   # Ctrl+C sets min workers back to 0
+```
 
 ## What You Get
 

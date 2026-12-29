@@ -7,6 +7,18 @@ Raw per-run artifacts remain in `docs/benchmarks/humaneval-*.json`.
 
 RunPod Hub image (llama.cpp `b13186`), RTX PRO 6000, `UD-Q4_K_XL`, ctx 131072, 1 slot, temperature 0.
 
+### Nemotron 3.5 Super (template default)
+
+| Timestamp (UTC) | Label | Model | Endpoint ID | Runtime | n | Passed | pass@1 | avg tok/s | avg latency | Failed tasks | JSON |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---|---|
+| 2026-12-29T21:31:48.981126+00:00 | **hub-n35super-q4kxl-reasoning-off** ★ | `nemotron` | `2biapppietbh72` | p1/ctx131072 | **164** | **158** | **96.3%** | 78.9 | 2.21s | HumanEval/83, HumanEval/129, HumanEval/130, +3 | [humaneval-nemotron-2026-12-29-222538.json](docs/benchmarks/humaneval-nemotron-2026-12-29-222538.json) |
+| 2026-12-29T22:05:30.126743+00:00 | **hub-n35super-q4kxl-reasoning-on-full** ★ | `nemotron` | `2biapppietbh72` | p1/ctx131072 | **164** | **161** | **98.2%** | 92.2 | 12.28s | HumanEval/129, HumanEval/132, HumanEval/145 | [humaneval-nemotron-2026-12-29-223149.json](docs/benchmarks/humaneval-nemotron-2026-12-29-223149.json) |
+
+- **Reasoning off** (`max_tokens=1024`, same as 3 Super): 6 failures; see the JSON for which were cut off.
+- **Reasoning on** (`max_tokens=8192`): **no wrong answers**: all 3 failures hit the token limit (HumanEval/129 cut off; /132 and /145 runaway reasoning, 22-26k characters, no code).
+
+### Nemotron 3 Super
+
 | Timestamp (UTC) | Label | Model | Endpoint ID | Runtime | n | Passed | pass@1 | avg tok/s | avg latency | Failed tasks | JSON |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---|---|
 | 2026-12-29T18:18:16.037927+00:00 | **hub-q4kxl-reasoning-off** ★ | `nemotron` | `2biapppietbh72` | p1/ctx131072 | **164** | **155** | **94.5%** | 72.5 | 2.19s | HumanEval/83, HumanEval/91, HumanEval/115, +6 | [humaneval-nemotron-2026-12-29-191212.json](docs/benchmarks/humaneval-nemotron-2026-12-29-191212.json) |
@@ -15,6 +27,8 @@ RunPod Hub image (llama.cpp `b13186`), RTX PRO 6000, `UD-Q4_K_XL`, ctx 131072, 1
 
 - **Reasoning off** (`max_tokens=1024`): 7 wrong answers, 2 cut off at 1024 tokens (HumanEval/129, /130). The default is now 2048, so a rerun will likely score slightly higher.
 - **Reasoning on** (`max_tokens=8192`): 3 wrong answers, 2 runaway reasoning traces (19-25k characters) that hit 8192 tokens without code (HumanEval/76, /145).
+
+### Common notes
 - `avg tok/s` here includes network and gateway time per request; llama.cpp's own timing shows ~92 tok/s generation.
 - Harness v2 (`scripts/humaneval.py`): sends Nemotron's `enable_thinking` switch, keeps code inside fenced blocks, strips `<think>`, drops the prompt's own `def` when the model rewrites the whole function, and labels empty or cut-off answers separately.
 

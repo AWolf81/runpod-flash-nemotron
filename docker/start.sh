@@ -19,7 +19,9 @@
 set -uo pipefail
 
 # ── Settings (all overridable as template env vars) ──────────────────────────
-HF_REPO="${HF_REPO:-unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF}"
+# Default: Nemotron 3.5 Super (text only; the vision projector is not loaded).
+# Measured 2026-12-29 vs 3 Super: HumanEval 96.3/98.2% vs 94.5/97.0%, same speed.
+HF_REPO="${HF_REPO:-unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF}"
 QUANT="${QUANT:-UD-Q4_K_XL}"
 MODEL_ALIAS="${MODEL_ALIAS:-nemotron}"
 LLAMA_CTX_SIZE="${LLAMA_CTX_SIZE:-131072}"
