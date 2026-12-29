@@ -163,8 +163,8 @@ async def test_pod_job_bridge(app: web.Application) -> None:
     done_tpl = post_output.replace("$RUNPOD_POD_ID", pod_id)
     session: ClientSession = app["session"]
     own = f"http://127.0.0.1:{PORT}"
-    tests = os.environ.get("RUNPOD_TESTS", "")
-    _test_log(f"bridge: started (RUNPOD_TESTS {len(tests)} chars: {tests[:300]!r})")
+    # Never log RUNPOD_TESTS itself: it is a presigned S3 URL with credentials.
+    _test_log("bridge: started")
 
     # Take jobs only once the model is ready, so test timeouts measure the API.
     while not await llama_ready(session):
