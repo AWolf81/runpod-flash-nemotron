@@ -39,6 +39,7 @@ The same model is also packaged as a RunPod Hub listing: a Docker image ([Docker
 | Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1`. The model was trained on 1M tokens (`n_ctx_train: 1048576`); 131072 is this template's default, not the model's limit. |
 | API | OpenAI-compatible: `https://<ENDPOINT_ID>.api.runpod.ai/v1/chat/completions` with your RunPod API key. Model id: `nemotron` (`MODEL_ALIAS`). |
 | Reasoning | On by default (returned separately as `reasoning_content`). Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`. |
+| Hugging Face token | **Set `HF_TOKEN`** (a read-only token is enough). The model is public, but Hugging Face throttles or blocks large anonymous downloads from shared IPs such as RunPod hosts ("Your IP address has downloaded a large amount without being logged in"). |
 | Pods | Set `LLAMA_API_KEY`: a pod's proxy URL is public. |
 
 All settings are environment variables; see [.runpod/hub.json](.runpod/hub.json) and the top of [docker/start.sh](docker/start.sh).

@@ -141,11 +141,10 @@
       {
         "key": "HF_TOKEN",
         "input": {
-          "name": "Hugging Face token",
+          "name": "Hugging Face token (recommended)",
           "type": "string",
-          "description": "Optional. Only needed for gated or private repos.",
-          "default": "",
-          "advanced": true
+          "description": "Recommended. The model is public, but Hugging Face throttles or blocks large anonymous downloads from shared IPs such as RunPod hosts. A read-only token gives each download your account's own allowance.",
+          "default": ""
         }
       }
     ]
