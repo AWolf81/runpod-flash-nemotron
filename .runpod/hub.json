@@ -1,6 +1,6 @@
 {
   "title": "Nemotron Super 120B (llama.cpp, OpenAI API)",
-  "description": "NVIDIA Nemotron 3.5 Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL, text only) on llama.cpp's llama-server with an OpenAI-compatible API and streaming. One RTX PRO 6000 (96 GB), ~92 tok/s, 128k context, reasoning on/off per request. HumanEval pass@1 96.3% (reasoning off) / 98.2% (reasoning on). Nemotron 3 Super as a preset. Cold start usually 1-7 min: the model loads from the worker's local disk (100 GB container disk); attach an optional volume (100 GB+, a global volume works) so the ~87 GB model is downloaded from Hugging Face only once. Community project, not affiliated with NVIDIA or RunPod.",
+  "description": "NVIDIA Nemotron 3.5 Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL, text only) on llama.cpp's llama-server with an OpenAI-compatible API and streaming. One RTX PRO 6000 (96 GB), ~92 tok/s, 128k context, reasoning on/off per request. HumanEval pass@1 96.3% (reasoning off) / 98.2% (reasoning on). Nemotron 3 Super as a preset. The model loads from the worker's local disk (100 GB container disk). Cold start ~3 min with a volume (100 GB+, a global volume works; recommended), 1-8 min without one, because the ~87 GB Hugging Face download speed varies by host. Community project, not affiliated with NVIDIA or RunPod.",
   "type": "serverless",
   "category": "language",
   "config": {

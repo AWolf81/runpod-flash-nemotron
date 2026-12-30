@@ -2,12 +2,12 @@
 
 Run NVIDIA Nemotron Super 120B-A12B (GGUF, llama.cpp) on RunPod as an OpenAI-compatible API for Claude Code, OpenCode, and Mistral Vibe. Two ways to deploy:
 
-- **RunPod Hub serverless template** (recommended): **Nemotron 3.5 Super** by default, Nemotron 3 Super as a preset; scales to zero, cold start 1–7 minutes. See [Deploy Without Flash](#deploy-without-flash-runpod-hub).
+- **RunPod Hub serverless template** (recommended): **Nemotron 3.5 Super** by default, Nemotron 3 Super as a preset; scales to zero, cold start ~3 minutes with a volume, 1–8 without. See [Deploy Without Flash](#deploy-without-flash-runpod-hub).
 - **RunPod Flash** (`nemotron.py`): Nemotron 3 Super with a shared network volume; the original setup, documented below.
 
 ## Status (Flash deployment)
 
-This section is about the Flash setup in `nemotron.py`. The Hub template has its own measurements in [Deploy Without Flash](#deploy-without-flash-runpod-hub); it is not tied to one datacenter and its cold starts are more predictable (1–7 minutes).
+This section is about the Flash setup in `nemotron.py`. The Hub template has its own measurements in [Deploy Without Flash](#deploy-without-flash-runpod-hub); it is not tied to one datacenter and its cold starts are more predictable (~3 minutes with a volume, 1–8 without).
 
 **Personal use / experimentation.** This works well as a private coding assistant for a single developer — inference quality and speed are production-grade (81 tok/s, 3.67s latency). The *deployment* is not.
 
@@ -35,7 +35,7 @@ The same model is also packaged as a RunPod Hub listing: a Docker image ([Docker
 | GPU | 1× RTX PRO 6000 (96 GB) |
 | Model | **Nemotron 3.5 Super** (`unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF`, `UD-Q4_K_XL`, ~87 GB), text only: the vision projector is not loaded, and llama.cpp skips the model's multi-token-prediction layer. Presets: Nemotron 3 Super `UD-Q4_K_XL` (~84 GB) and `UD-IQ4_XS` (~65 GB). |
 | Container disk | **100 GB.** The model is always loaded from the worker's local disk. |
-| Volume | Optional, at least 100 GB (Serverless: `/runpod-volume`, Pod: `/workspace`); a global volume works. See [Cold starts](#cold-starts-hub-image). |
+| Volume | Optional but recommended for predictable cold starts (~3 min instead of 1–8), at least 100 GB (Serverless: `/runpod-volume`, Pod: `/workspace`); a global volume works. See [Cold starts](#cold-starts-hub-image). |
 | Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1`. The model was trained on 1M tokens (`n_ctx_train: 1048576`); 131072 is this template's default, not the model's limit. |
 | API | OpenAI-compatible: `https://<ENDPOINT_ID>.api.runpod.ai/v1/chat/completions` with your RunPod API key. Model id: `nemotron` (`MODEL_ALIAS`). |
 | Reasoning | On by default (returned separately as `reasoning_content`). Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`. |
@@ -60,10 +60,10 @@ Details and raw results: [docs/benchmarks/humaneval-summary.md](docs/benchmarks/
 
 | Start | What happens | Worker start → ready |
 |---|---|---|
-| First start, empty volume (or no volume) | Download from Hugging Face straight to the local disk, load. With a volume, the model is then copied to the volume **in the background** (~8 min on a global volume). | 1–2 min on a fast host (Nemotron 3.5: 87 GB in 44 s, ready after 55 s) |
-| Later starts, model on the volume | Copy volume → local disk (one sequential reader per file, ~450 MB/s), load | **3–4 min** (copy ~170 s, load 10–50 s) |
+| First start, empty volume (or no volume) | Download from Hugging Face straight to the local disk, load. With a volume, the model is then copied to the volume **in the background** (~8 min on a global volume). | **1–7 min**, depending on the host: Nemotron 3.5 (87 GB) downloaded in 44 s once (ready after 55 s) and in 414 s another time (ready after ~7 min), both on 2026-12-29/30 |
+| Later starts, model on the volume | Copy volume → local disk (one sequential reader per file, ~450–530 MB/s), load | **~3 min** (copy 161–173 s, load 10–50 s; 174 s on 2026-12-30) |
 
-Add 0–3 min before the worker starts while RunPod finds a GPU and pulls the image: from a client's point of view a cold start usually takes **1–7 minutes**. The Hugging Face download was faster than the copy from a global volume in our tests, so a volume mainly protects against slow or unavailable downloads; it is optional. FlashBoot (on by default) can resume a paused worker much faster, but is not guaranteed.
+Add up to 1–3 min before the worker starts while RunPod finds a GPU and pulls the image: from a client's point of view a cold start takes **1–8 minutes** without a volume (measured: 7:24 with a slow download) and **about 3 minutes** with a volume holding the model. The Hugging Face download speed varied tenfold between hosts (with `HF_TOKEN` set), while the volume copy stayed at ~3 min: **attach a volume for predictable cold starts**; without one, the endpoint works too, just less predictably. FlashBoot (on by default) can resume a paused worker much faster, but is not guaranteed.
 
 While a worker starts, RunPod's gateway holds requests (clients see a wait or a timeout, not an error page). Once it is up:
 
@@ -112,7 +112,7 @@ HUB_ENDPOINT_ID=<endpoint-id>
 | `scripts/hub.sh seeded` | After a first start: keep the worker busy until the volume is seeded. |
 | `scripts/hub.sh health` | One `/health` call. |
 
-There is no need to keep a worker running: a cold start takes 3–7 minutes and the endpoint's **idle timeout** decides how long a worker stays after the last request. Recommended endpoint settings:
+There is no need to keep a worker running: a cold start takes ~3 minutes with a volume (1–8 without) and the endpoint's **idle timeout** decides how long a worker stays after the last request. Recommended endpoint settings:
 
 | Setting | Value | Why |
 |---|---|---|
