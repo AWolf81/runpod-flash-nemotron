@@ -1,0 +1,152 @@
+{
+  "title": "Nemotron Super 120B (llama.cpp, OpenAI API)",
+  "description": "NVIDIA Nemotron 3.5 Super 120B-A12B (Unsloth GGUF, UD-Q4_K_XL, text only) on llama.cpp's llama-server with an OpenAI-compatible API and streaming. One RTX PRO 6000 (96 GB), ~92 tok/s, 128k context, reasoning on/off per request. HumanEval pass@1 96.3% (reasoning off) / 98.2% (reasoning on). Nemotron 3 Super as a preset. Cold start usually 1-7 min: the model loads from the worker's local disk (100 GB container disk); attach an optional volume (100 GB+, a global volume works) so the ~87 GB model is downloaded from Hugging Face only once. Community project, not affiliated with NVIDIA or RunPod.",
+  "type": "serverless",
+  "category": "language",
+  "config": {
+    "runsOn": "GPU",
+    "endpointType": "LB",
+    "containerDiskInGb": 100,
+    "gpuCount": 1,
+    "gpuIds": "BLACKWELL_96",
+    "allowedCudaVersions": ["12.8", "12.9", "13.0", "13.1", "13.2"],
+    "presets": [
+      {
+        "name": "Nemotron 3.5 Super - UD-Q4_K_XL (default)",
+        "defaults": {
+          "HF_REPO": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+          "QUANT": "UD-Q4_K_XL"
+        }
+      },
+      {
+        "name": "Nemotron 3 Super - UD-Q4_K_XL",
+        "defaults": {
+          "HF_REPO": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+          "QUANT": "UD-Q4_K_XL"
+        }
+      },
+      {
+        "name": "Nemotron 3 Super - UD-IQ4_XS (smaller, faster cold start)",
+        "defaults": {
+          "HF_REPO": "unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF",
+          "QUANT": "UD-IQ4_XS"
+        }
+      }
+    ],
+    "env": [
+      {
+        "key": "HF_REPO",
+        "input": {
+          "name": "Hugging Face GGUF repo",
+          "type": "string",
+          "description": "Repo with the GGUF files. Default: Nemotron 3.5 Super; unsloth/NVIDIA-Nemotron-3-Super-120B-A12B-GGUF for Nemotron 3 Super.",
+          "default": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+          "advanced": true
+        }
+      },
+      {
+        "key": "QUANT",
+        "input": {
+          "name": "Quant",
+          "type": "string",
+          "description": "Quant to download and serve. UD-Q4_K_XL: ~87 GB (3.5 Super) / ~84 GB (3 Super). UD-IQ4_XS (~65 GB) exists for Nemotron 3 Super only.",
+          "default": "UD-Q4_K_XL",
+          "options": [
+            { "label": "UD-Q4_K_XL", "value": "UD-Q4_K_XL" },
+            { "label": "UD-IQ4_XS (Nemotron 3 Super only)", "value": "UD-IQ4_XS" }
+          ]
+        }
+      },
+      {
+        "key": "LLAMA_CTX_SIZE",
+        "input": {
+          "name": "Context size",
+          "type": "number",
+          "description": "Context window in tokens (per server; shared across parallel slots).",
+          "default": 131072,
+          "min": 4096,
+          "max": 131072
+        }
+      },
+      {
+        "key": "LLAMA_PARALLEL",
+        "input": {
+          "name": "Parallel slots",
+          "type": "number",
+          "description": "Concurrent requests per worker. The context is split across slots.",
+          "default": 1,
+          "min": 1,
+          "max": 4,
+          "advanced": true
+        }
+      },
+      {
+        "key": "MODEL_ALIAS",
+        "input": {
+          "name": "Model name",
+          "type": "string",
+          "description": "Model id reported by /v1/models.",
+          "default": "nemotron",
+          "advanced": true
+        }
+      },
+      {
+        "key": "LLAMA_API_KEY",
+        "input": {
+          "name": "API key (Pods only)",
+          "type": "string",
+          "description": "Leave empty on Serverless (RunPod's API key protects the endpoint). Set it when you deploy as a Pod, whose proxy URL is public.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "LOCAL_COPY",
+        "input": {
+          "name": "Copy model to local disk",
+          "type": "string",
+          "description": "auto: copy the model from the volume (or download it) to the worker's local container disk and load it from there, if the disk is big enough. Much faster cold starts than loading from a volume. 0: load straight from the volume.",
+          "default": "auto",
+          "options": [
+            { "label": "auto", "value": "auto" },
+            { "label": "off (load from volume)", "value": "0" }
+          ],
+          "advanced": true
+        }
+      },
+      {
+        "key": "MODEL_SOURCE",
+        "input": {
+          "name": "Model source",
+          "type": "string",
+          "description": "auto: use the attached volume, or Hugging Face when there is none. hf: always download from Hugging Face to the local disk (no volume needed).",
+          "default": "auto",
+          "options": [
+            { "label": "auto", "value": "auto" },
+            { "label": "Hugging Face every cold start", "value": "hf" }
+          ],
+          "advanced": true
+        }
+      },
+      {
+        "key": "LLAMA_EXTRA_ARGS",
+        "input": {
+          "name": "Extra llama-server args",
+          "type": "string",
+          "description": "Appended to the llama-server command line.",
+          "default": "",
+          "advanced": true
+        }
+      },
+      {
+        "key": "HF_TOKEN",
+        "input": {
+          "name": "Hugging Face token (recommended)",
+          "type": "string",
+          "description": "Recommended. The model is public, but Hugging Face throttles or blocks large anonymous downloads from shared IPs such as RunPod hosts. A read-only token gives each download your account's own allowance.",
+          "default": ""
+        }
+      }
+    ]
+  }
+}

@@ -1,8 +1,13 @@
 # runpod-flash-nemotron
 
-Run NVIDIA Nemotron-3-Super-120B-A12B GGUF on RunPod Flash with a shared network volume and expose it as an OpenAI-compatible API for Claude Code, OpenCode, and Mistral Vibe.
+Run NVIDIA Nemotron Super 120B-A12B (GGUF, llama.cpp) on RunPod as an OpenAI-compatible API for Claude Code, OpenCode, and Mistral Vibe. Two ways to deploy:
 
-## Status
+- **RunPod Hub serverless template** (recommended): **Nemotron 3.5 Super** by default, Nemotron 3 Super as a preset; scales to zero, cold start 1–7 minutes. See [Deploy Without Flash](#deploy-without-flash-runpod-hub).
+- **RunPod Flash** (`nemotron.py`): Nemotron 3 Super with a shared network volume; the original setup, documented below.
+
+## Status (Flash deployment)
+
+This section is about the Flash setup in `nemotron.py`. The Hub template has its own measurements in [Deploy Without Flash](#deploy-without-flash-runpod-hub); it is not tied to one datacenter and its cold starts are more predictable (1–7 minutes).
 
 **Personal use / experimentation.** This works well as a private coding assistant for a single developer — inference quality and speed are production-grade (81 tok/s, 3.67s latency). The *deployment* is not.
 
@@ -12,11 +17,117 @@ What's missing before this could serve production traffic:
 |-----|--------|
 | ~~No streaming (SSE)~~ | SSE streaming now supported via `StreamingResponse` — Claude Code and OpenCode stream by default |
 | Cold-start variance (00:22–08:12 in latest logs) | Unacceptable SLA for any user-facing product |
-| Concurrency not fully production-validated | `p2/ctx100k` is benchmarked on 1 worker (HumanEval pass@1 **57.9% on full 164 problems**, 78.9 tok/s avg), but 2-worker autoscale behavior is still variable/throttled; treat multi-worker throughput as experimental. See [docs/benchmarks/humaneval-summary.md](docs/benchmarks/humaneval-summary.md). |
+| Concurrency not fully production-validated | Benchmarked on 1 worker (HumanEval pass@1 **94.5%** reasoning off / **97.0%** reasoning on, full 164 problems, `UD-Q4_K_XL`; the earlier 57.9% came from a benchmark script that cut reasoning off at 512 tokens), but 2-worker autoscale behavior is still variable/throttled; treat multi-worker throughput as experimental. See [docs/benchmarks/humaneval-summary.md](docs/benchmarks/humaneval-summary.md). |
 | EU-RO-1 datacenter only | No region failover; high latency from outside Europe |
 | No rate limiting or cost caps | A single runaway loop can run up an unbounded GPU bill |
 
 For personal use all of this is fine — you control the key, you know the latency, you're the only user.
+
+## Deploy Without Flash (RunPod Hub)
+
+<!-- TODO: replace with the Hub listing link once RunPod has approved it, and add the badge:
+[![RunPod Hub](https://img.shields.io/badge/RunPod-Hub-673ab7)](HUB_LINK?ref=nqca85x5) -->
+
+The same model is also packaged as a RunPod Hub listing: a Docker image ([Dockerfile](Dockerfile), [docker/start.sh](docker/start.sh), [.runpod/handler.py](.runpod/handler.py)) on the official llama.cpp CUDA image, with no Flash and no build step. Deploy it as a **Serverless load-balanced endpoint** (scales to zero) or as a **Pod**.
+
+| Setting | Value |
+|---|---|
+| GPU | 1× RTX PRO 6000 (96 GB) |
+| Model | **Nemotron 3.5 Super** (`unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF`, `UD-Q4_K_XL`, ~87 GB), text only: the vision projector is not loaded, and llama.cpp skips the model's multi-token-prediction layer. Presets: Nemotron 3 Super `UD-Q4_K_XL` (~84 GB) and `UD-IQ4_XS` (~65 GB). |
+| Container disk | **100 GB.** The model is always loaded from the worker's local disk. |
+| Volume | Optional, at least 100 GB (Serverless: `/runpod-volume`, Pod: `/workspace`); a global volume works. See [Cold starts](#cold-starts-hub-image). |
+| Context | `LLAMA_CTX_SIZE=131072` (default), `LLAMA_PARALLEL=1`. The model was trained on 1M tokens (`n_ctx_train: 1048576`); 131072 is this template's default, not the model's limit. |
+| API | OpenAI-compatible: `https://<ENDPOINT_ID>.api.runpod.ai/v1/chat/completions` with your RunPod API key. Model id: `nemotron` (`MODEL_ALIAS`). |
+| Reasoning | On by default (returned separately as `reasoning_content`). Turn it off per request with `"chat_template_kwargs": {"enable_thinking": false}`. |
+| Hugging Face token | **Set `HF_TOKEN`** (a read-only token is enough). The model is public, but Hugging Face throttles or blocks large anonymous downloads from shared IPs such as RunPod hosts ("Your IP address has downloaded a large amount without being logged in"). |
+| Pods | Set `LLAMA_API_KEY`: a pod's proxy URL is public. |
+
+All settings are environment variables; see [.runpod/hub.json](.runpod/hub.json) and the top of [docker/start.sh](docker/start.sh).
+
+### Measured (2026-12-29, RTX PRO 6000, `UD-Q4_K_XL`)
+
+| | Nemotron 3.5 Super (default) | Nemotron 3 Super |
+|---|---|---|
+| Generation (llama.cpp timings, single request) | ~92 tok/s | ~92 tok/s |
+| HumanEval pass@1, reasoning off (1024 tokens) | **96.3%** (158/164), 2.2 s per task | 94.5% (155/164), 2.2 s per task |
+| HumanEval pass@1, reasoning on (8192 tokens) | **98.2%** (161/164), 12.3 s per task | 97.0% (159/164), 9.4 s per task |
+
+With reasoning on, all three Nemotron 3.5 failures hit the 8192-token limit (two runaway reasoning traces, one cut-off answer); none was a wrong answer.
+
+Details and raw results: [docs/benchmarks/humaneval-summary.md](docs/benchmarks/humaneval-summary.md).
+
+### Cold starts (Hub image)
+
+| Start | What happens | Worker start → ready |
+|---|---|---|
+| First start, empty volume (or no volume) | Download from Hugging Face straight to the local disk, load. With a volume, the model is then copied to the volume **in the background** (~8 min on a global volume). | 1–2 min on a fast host (Nemotron 3.5: 87 GB in 44 s, ready after 55 s) |
+| Later starts, model on the volume | Copy volume → local disk (one sequential reader per file, ~450 MB/s), load | **3–4 min** (copy ~170 s, load 10–50 s) |
+
+Add 0–3 min before the worker starts while RunPod finds a GPU and pulls the image: from a client's point of view a cold start usually takes **1–7 minutes**. The Hugging Face download was faster than the copy from a global volume in our tests, so a volume mainly protects against slow or unavailable downloads; it is optional. FlashBoot (on by default) can resume a paused worker much faster, but is not guaranteed.
+
+While a worker starts, RunPod's gateway holds requests (clients see a wait or a timeout, not an error page). Once it is up:
+
+- `GET /ping`: 200 when ready (RunPod's health check; 204 while loading).
+- `GET /health`: `{"status": "ready", "volume": "..."}`. `volume` is `seeding` while a first-start worker still copies the model to the volume. **Keep it running until `seeded`**, otherwise the next worker downloads again. Other values: `ready` (copied from the volume), `seeded`, `seed failed`, `none` (no volume).
+
+Why not load straight from the volume: RunPod's global volume is a FUSE filesystem (`fuseblk`) that keeps nothing in the page cache, so llama.cpp's memory-mapped load read it at ~100 MB/s (~20 min for this model). Large sequential reads are fast; that is what the copy uses.
+
+### Test your endpoint
+
+The first request starts a worker; until it is ready, RunPod holds requests (expect a wait or a timeout on the first call, see [Cold starts](#cold-starts-hub-image)).
+
+```bash
+export RUNPOD_API_KEY=rp_...            # or: read -rsp "Key: " RUNPOD_API_KEY; export RUNPOD_API_KEY
+EP=https://<ENDPOINT_ID>.api.runpod.ai
+
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" $EP/ping      # 200 when ready
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" $EP/health    # {"status": "ready", "volume": "..."}
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" $EP/v1/models
+
+curl -s -H "Authorization: Bearer $RUNPOD_API_KEY" -H "Content-Type: application/json" \
+  $EP/v1/chat/completions -d '{
+    "model": "nemotron",
+    "messages": [{"role": "user", "content": "Write a Python one-liner to reverse a string."}],
+    "max_tokens": 200,
+    "chat_template_kwargs": {"enable_thinking": false}
+  }'
+```
+
+Drop `chat_template_kwargs` to get reasoning (returned as `reasoning_content`); add `"stream": true` for server-sent events. With the repo checked out, `scripts/hub.sh check` runs all of this in one go.
+
+### Daily use (Hub endpoint)
+
+Put the endpoint ID next to your key in `.env` (both optional; the script asks otherwise, without echoing the key):
+
+```bash
+RUNPOD_API_KEY=rp_...        # a key that may call the endpoint is enough
+HUB_ENDPOINT_ID=<endpoint-id>
+```
+
+| Command | What it does |
+|---|---|
+| `scripts/hub.sh wait` | Start a worker if none runs and wait until it is ready (beeps). Use it to warm up before you start working. |
+| `scripts/hub.sh poll` | Show `/ping` + `/health` every 15 s with elapsed time (Ctrl+C to stop). |
+| `scripts/hub.sh check` | Smoke test: model info, reasoning off, reasoning on, streaming. |
+| `scripts/hub.sh seeded` | After a first start: keep the worker busy until the volume is seeded. |
+| `scripts/hub.sh health` | One `/health` call. |
+
+There is no need to keep a worker running: a cold start takes 3–7 minutes and the endpoint's **idle timeout** decides how long a worker stays after the last request. Recommended endpoint settings:
+
+| Setting | Value | Why |
+|---|---|---|
+| Active (min) workers | 0 | An active worker bills around the clock. |
+| Max workers | 1 | `LLAMA_PARALLEL=1` serves one request at a time. |
+| Idle timeout | 600–1800 s | Longer = fewer cold starts after breaks, but up to that long idle billing after the last request. |
+| Initialization timeout | 1800 s or more | A first start downloads ~84 GB; a shorter limit can restart the worker mid-download. |
+| FlashBoot | on | Can resume a paused worker in seconds; free, not guaranteed. |
+| Expose HTTP ports | 80 | The proxy and `/ping` listen there. |
+
+If you prefer a worker that stays up until you stop it, `warmup.sh` works for this endpoint too (it needs a key that may edit the endpoint, e.g. the one used for `flash deploy`):
+
+```bash
+WARMUP_MAX_WORKERS=1 WARMUP_EXIT_MAX_WORKERS=1 bash warmup.sh <endpoint-id>   # Ctrl+C sets min workers back to 0
+```
 
 ## What You Get
 
@@ -374,7 +485,7 @@ Default: `--ctx-size 32768`, all layers on GPU.
 
 **Minimum RAM:** 128 GB. The 84 GB GGUF is `mmap`'d, so the kernel keeps a full copy in system RAM as page cache alongside the VRAM copy (~84 GB page cache + OS overhead). 64 GB is not enough.
 
-**Maximum context: 131072 (128k tokens)** — the model's trained limit. On 96 GB VRAM + 128 GB RAM you hit the model ceiling, not a hardware limit. The KV cache is small because only 8 of the layers are full attention; the rest are Mamba2 SSM with fixed-size recurrent state (~659 MiB regardless of context length). At 128k ctx the KV cache is ~781 MiB in VRAM, leaving ~31 GB headroom.
+**Tested context: 131072 (128k tokens).** This is not the model's limit: llama.cpp reports `n_ctx_train: 1048576` (1M tokens) for this GGUF. Larger contexts are untested here. The KV cache is small because only 8 of the layers are full attention; the rest are Mamba2 SSM with fixed-size recurrent state (~659 MiB regardless of context length). At 128k ctx the KV cache is ~781 MiB in VRAM, leaving ~31 GB headroom.
 
 For 128k context:
 

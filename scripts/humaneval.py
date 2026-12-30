@@ -99,18 +99,74 @@ def ensure_output_path(args: argparse.Namespace, model: str) -> Path:
     return BENCHMARK_DIR / f"humaneval-{sanitize_slug(model)}-{ts}.json"
 
 
-def strip_fences(completion: str) -> str:
-    """Strip markdown fences if the model adds them."""
-    lines = completion.splitlines()
-    cleaned = []
-    in_fence = False
-    for line in lines:
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
-            cleaned.append(line)
-    return "\n".join(cleaned)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+_FENCE_RE = re.compile(r"```[ \t]*(?:python|py|python3)?[ \t]*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def strip_reasoning(text: str) -> str:
+    """Remove inline <think>...</think> blocks (when the server does not split
+    reasoning into `reasoning_content`) and an unterminated leading <think>."""
+    text = _THINK_RE.sub("", text or "")
+    if "<think>" in text and "</think>" not in text:
+        # Reasoning was cut off before it finished: there is no answer.
+        return ""
+    return text.replace("</think>", "")
+
+
+def extract_code(completion: str) -> str:
+    """Return the code part of a completion.
+
+    The old version dropped every line *inside* ``` fences, which threw away
+    the code whenever the model fenced it. Now: if there are fenced blocks,
+    keep the longest one; otherwise use the text as-is.
+    """
+    text = strip_reasoning(completion).strip("\n")
+    blocks = _FENCE_RE.findall(text)
+    if blocks:
+        return max(blocks, key=len).strip("\n")
+    # Unclosed fence (truncated output): drop the opening fence line only.
+    if text.lstrip().startswith("```"):
+        text = text.lstrip().split("\n", 1)[1] if "\n" in text.lstrip() else ""
+    return text
+
+
+def _prompt_header(prompt: str, entry_point: str) -> str:
+    """Everything in the HumanEval prompt before `def <entry_point>(`.
+
+    Kept when the model rewrites the whole function, so imports (`List`) and
+    helper functions some prompts define first (e.g. `is_palindrome` in
+    HumanEval/10, `encode_cyclic` in HumanEval/38) stay defined.
+    """
+    m = re.search(rf"^def\s+{re.escape(entry_point)}\s*\(", prompt, re.MULTILINE)
+    header = prompt[: m.start()] if m else ""
+    return header.rstrip() + "\n\n" if header.strip() else ""
+
+
+def build_program(problem: dict[str, Any], code: str) -> tuple[dict[str, Any], str]:
+    """Return (problem, completion) for human_eval's check_correctness, which
+    runs `problem["prompt"] + completion + test`.
+
+    - Model returned the full function (`def <entry_point>(` at column 0):
+      replace the prompt with the part before its `def`, so the function is
+      not defined twice and the prompt's open docstring cannot swallow the code.
+    - Model returned only the body: make sure it is indented under the
+      prompt's `def`.
+    """
+    entry = problem["entry_point"]
+    if re.search(rf"^def\s+{re.escape(entry)}\s*\(", code, re.MULTILINE):
+        patched = dict(problem)
+        patched["prompt"] = _prompt_header(problem["prompt"], entry)
+        return patched, code + "\n"
+
+    lines = code.splitlines()
+    first = next((line for line in lines if line.strip()), "")
+    if first and not first[0].isspace():
+        lines = [("    " + line) if line.strip() else line for line in lines]
+    return problem, "\n".join(lines) + "\n"
+
+
+# Backwards-compatible name used elsewhere in older scripts.
+strip_fences = extract_code
 
 
 def classify_checker_failure(message: str) -> str:
@@ -124,28 +180,62 @@ def classify_checker_failure(message: str) -> str:
     return "checker_fail"
 
 
-def get_completion(client, prompt: str, model: str, max_tokens: int) -> dict[str, Any]:
-    t0 = time.monotonic()
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
+REASONING_KWARGS: dict[str, dict[str, Any] | None] = {
+    # Nemotron 3 / 3.5 chat template switches (see the model card).
+    "on": {"enable_thinking": True},
+    "low": {"enable_thinking": True, "low_effort": True},
+    "off": {"enable_thinking": False},
+    # Send nothing: use whatever the server/template defaults to.
+    "default": None,
+}
+
+
+def get_completion(
+    client,
+    prompt: str,
+    model: str,
+    max_tokens: int,
+    reasoning: str = "off",
+    temperature: float = 0.0,
+    top_p: float | None = None,
+) -> dict[str, Any]:
+    extra_body: dict[str, Any] = {}
+    kwargs = REASONING_KWARGS.get(reasoning)
+    if kwargs is not None:
+        extra_body["chat_template_kwargs"] = kwargs
+
+    request: dict[str, Any] = {
+        "model": model,
+        "messages": [
             {
                 "role": "system",
                 "content": (
                     "You are an expert Python programmer. "
-                    "Complete the function body exactly as asked. "
-                    "Output ONLY raw Python code with no markdown fences and no explanation."
+                    "Complete the given Python function. "
+                    "Reply with the complete function in a single ```python code block "
+                    "and nothing else."
                 ),
             },
             {"role": "user", "content": f"Complete this Python function:\n\n{prompt}"},
         ],
-        max_tokens=max_tokens,
-        temperature=0.0,
-    )
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if top_p is not None:
+        request["top_p"] = top_p
+    if extra_body:
+        request["extra_body"] = extra_body
+
+    t0 = time.monotonic()
+    response = client.chat.completions.create(**request)
     elapsed = time.monotonic() - t0
 
     choice = response.choices[0]
     content = choice.message.content or ""
+    reasoning_text = getattr(choice.message, "reasoning_content", None) or ""
+    if not reasoning_text:
+        extra = getattr(choice.message, "model_extra", None) or {}
+        reasoning_text = extra.get("reasoning_content") or extra.get("reasoning") or ""
 
     usage = response.usage
     completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
@@ -164,6 +254,7 @@ def get_completion(client, prompt: str, model: str, max_tokens: int) -> dict[str
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "finish_reason": choice.finish_reason,
+        "reasoning_chars": len(reasoning_text),
     }
 
 
@@ -322,6 +413,7 @@ def run_humaneval(args: argparse.Namespace) -> int:
         print(f"  runtime  : {runtime_cfg}")
     print(f"  problems : {len(task_ids)} / 164")
     print(f"  workers  : {args.workers}")
+    print(f"  reasoning: {args.reasoning}  max_tokens={args.max_tokens}  temperature={args.temperature}")
     print(f"  timeout  : {args.timeout}s per problem")
     print()
 
@@ -331,15 +423,32 @@ def run_humaneval(args: argparse.Namespace) -> int:
         problem = problems[task_id]
 
         try:
-            completion = get_completion(client, problem["prompt"], model, args.max_tokens)
-            solution = strip_fences(completion["text"])
-            checker = check_correctness(problem, solution, timeout=args.timeout)
+            completion = get_completion(
+                client,
+                problem["prompt"],
+                model,
+                args.max_tokens,
+                reasoning=args.reasoning,
+                temperature=args.temperature,
+                top_p=args.top_p,
+            )
+            code = extract_code(completion["text"])
+            check_problem, solution = build_program(problem, code)
+            checker = check_correctness(check_problem, solution, timeout=args.timeout)
             checker_result = str(checker.get("result", ""))
             passed = bool(checker.get("passed"))
 
             if passed:
                 failure_type = None
                 error = None
+            elif not code.strip():
+                # Separate "model produced no code" from "code was wrong":
+                # usually max_tokens spent on reasoning.
+                failure_type = "truncated_empty" if completion["finish_reason"] == "length" else "empty_answer"
+                error = f"no code in answer (finish_reason={completion['finish_reason']}, reasoning_chars={completion['reasoning_chars']})"
+            elif completion["finish_reason"] == "length":
+                failure_type = "truncated"
+                error = f"hit max_tokens; {checker_result}"
             else:
                 failure_type = classify_checker_failure(checker_result)
                 error = checker_result
@@ -357,6 +466,7 @@ def run_humaneval(args: argparse.Namespace) -> int:
                 "completion_tokens": completion["completion_tokens"],
                 "total_tokens": completion["total_tokens"],
                 "finish_reason": completion["finish_reason"],
+                "reasoning_chars": completion["reasoning_chars"],
             }
 
         except Exception as e:
@@ -447,6 +557,10 @@ def run_humaneval(args: argparse.Namespace) -> int:
         "avg_latency_s": round(avg_latency_s, 3),
         "workers": args.workers,
         "max_tokens": args.max_tokens,
+        "reasoning": args.reasoning,
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "harness_version": 2,
         "timeout_s": args.timeout,
         "failure_summary": build_failure_summary(ordered_results),
         "failed_tasks": failed_tasks,
@@ -468,7 +582,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="HumanEval pass@1 benchmark for Nemotron endpoint")
     parser.add_argument("--n", type=int, default=20, help="Number of problems to run (default: 20, max: 164)")
     parser.add_argument("--workers", type=int, default=1, help="Parallel request workers (default: 1)")
-    parser.add_argument("--max-tokens", type=int, default=512, help="Max tokens per completion (default: 512)")
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=0,
+        help="Max tokens per completion (reasoning and answer share it). "
+        "Default: 2048 with --reasoning off, 8192 otherwise",
+    )
+    parser.add_argument(
+        "--reasoning",
+        choices=sorted(REASONING_KWARGS),
+        default="off",
+        help="Nemotron thinking mode sent as chat_template_kwargs (default: off)",
+    )
+    parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0, greedy)")
+    parser.add_argument("--top-p", type=float, default=None, help="top_p (default: not sent)")
     parser.add_argument("--timeout", type=float, default=10.0, help="Execution timeout per problem in seconds")
     parser.add_argument("--endpoint", type=str, default="", help="Override endpoint URL")
     parser.add_argument("--model", type=str, default="", help="Override model id")
@@ -485,6 +613,9 @@ def main() -> None:
     args = parser.parse_args()
 
     args.n = max(1, min(args.n, 164))
+    if args.max_tokens <= 0:
+        # 1024 cut off 2/164 answers (HumanEval/129, /130) in the 2026-12-29 run.
+        args.max_tokens = 2048 if args.reasoning == "off" else 8192
     args.preview_chars = max(80, args.preview_chars)
 
     sys.exit(run_humaneval(args))

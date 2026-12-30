@@ -9,11 +9,20 @@
 #   WARMUP_RECYCLE_ON_START=1      # default 1 (force 0->1 rollout)
 #   WARMUP_READY_STABLE_POLLS=3    # default 3 consecutive ready polls
 #   WARMUP_POLL_INTERVAL=10        # seconds
+#   WARMUP_EXIT_MAX_WORKERS=0      # max workers after Ctrl+C (Hub endpoint: 1)
+#
+# Hub endpoint:  WARMUP_MAX_WORKERS=1 WARMUP_EXIT_MAX_WORKERS=1 bash warmup.sh <hub-endpoint-id>
+# (/warmup and /keepalive are Flash-only routes; on the Hub image they are
+# simply ignored.)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-RUNPOD_REST_API="https://rest.runpod.io/v1"
+# Endpoint update API. rest.runpod.io stopped resolving (2026-12-29); the v2
+# API (PATCH /v2/serverless/{id}, key scope serverless:write) is tried first,
+# the legacy REST host second.
+RUNPOD_SERVERLESS_API="${RUNPOD_SERVERLESS_API:-https://api.runpod.io/v2/serverless}"
+RUNPOD_REST_API="${RUNPOD_REST_API:-https://rest.runpod.io/v1}"
 RUNPOD_V2_API="https://api.runpod.ai/v2"
 DEFAULT_ENDPOINT_ID="c1fb77ul6l2dw2"
 POLL_INTERVAL="${WARMUP_POLL_INTERVAL:-10}"
@@ -93,22 +102,67 @@ scale() {
     payload_with_standby="{\"workersMin\": ${min}, \"workersMax\": ${max}, \"workersStandby\": ${STANDBY_WORKERS}}"
     payload_basic="{\"workersMin\": ${min}, \"workersMax\": ${max}}"
 
-    result="$(curl -sS --connect-timeout 5 --max-time 20 -X PATCH "${RUNPOD_REST_API}/endpoints/${ENDPOINT_ID}" \
-        -H "Content-Type: application/json" \
-        -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
-        -d "${payload_with_standby}")"
-    local actual_min actual_max actual_standby
-    actual_min="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersMin","?"))' 2>/dev/null || echo "?")"
-    actual_max="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersMax","?"))' 2>/dev/null || echo "?")"
-    actual_standby="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersStandby","?"))' 2>/dev/null || echo "?")"
+    local actual_min actual_max actual_standby url v2_payload
+    # 1. v2 API: settings are nested as "workers": {min, max, idleTimeout,
+    #    initTimeout}. Read the block first and send it back whole with only
+    #    min/max changed, so a full replace cannot reset the timeouts.
+    #    (curl failures must not abort the script under `set -e`.)
+    local v2_current
+    v2_current="$(curl -sS --connect-timeout 5 --max-time 20 "${RUNPOD_SERVERLESS_API}/${ENDPOINT_ID}" \
+        -H "Authorization: Bearer ${RUNPOD_API_KEY}" 2>&1 || true)"
+    v2_payload="$(printf '%s' "${v2_current}" | python3 -c '
+import json, sys
+w = (json.load(sys.stdin).get("workers") or {})
+if not isinstance(w, dict) or "max" not in w:
+    sys.exit(1)
+w["min"], w["max"] = int(sys.argv[1]), int(sys.argv[2])
+print(json.dumps({"workers": w}))
+' "${min}" "${max}" 2>/dev/null || true)"
+    if [[ -z "${v2_payload}" ]]; then
+        log "    v2 API: could not read the endpoint: $(printf '%s' "${v2_current}" | head -c 200)"
+    fi
+    if [[ -n "${v2_payload}" ]]; then
+        result="$(curl -sS --connect-timeout 5 --max-time 20 -X PATCH "${RUNPOD_SERVERLESS_API}/${ENDPOINT_ID}" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
+            -d "${v2_payload}" 2>&1 || true)"
+        read -r actual_min actual_max < <(echo "${result}" | python3 -c '
+import json, sys
+try:
+    w = json.load(sys.stdin).get("workers") or {}
+    print(w.get("min", "?"), w.get("max", "?"))
+except Exception:
+    print("? ?")
+' 2>/dev/null || echo "? ?")
+        if [[ "${actual_min}" != "?" && "${actual_max}" != "?" ]]; then
+            log "    workers: min=${actual_min} max=${actual_max} (v2 API)"
+            return 0
+        fi
+        log "    v2 API: no usable answer: $(echo "${result}" | head -c 200)"
+    fi
 
-    # Some RunPod accounts/endpoints reject workersStandby in this PATCH API.
-    # Fallback to the legacy workersMin/workersMax-only payload when needed.
+    # 2. Legacy REST API (flat workersMin/workersMax).
+    for url in "${RUNPOD_REST_API}/endpoints/${ENDPOINT_ID}"; do
+        result="$(curl -sS --connect-timeout 5 --max-time 20 -X PATCH "${url}" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
+            -d "${payload_basic}" 2>&1 || true)"
+        actual_min="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersMin","?"))' 2>/dev/null || echo "?")"
+        actual_max="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersMax","?"))' 2>/dev/null || echo "?")"
+        actual_standby="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersStandby","n/a"))' 2>/dev/null || echo "n/a")"
+        if [[ "${actual_min}" != "?" && "${actual_max}" != "?" ]]; then
+            log "    (via ${url%/"${ENDPOINT_ID}"})"
+            break
+        fi
+        log "    ${url%/"${ENDPOINT_ID}"}: no usable answer: $(echo "${result}" | head -c 200)"
+    done
+
+    # Legacy REST: some endpoints also accept workersStandby.
     if [[ "${actual_min}" == "?" || "${actual_max}" == "?" ]]; then
         result="$(curl -sS --connect-timeout 5 --max-time 20 -X PATCH "${RUNPOD_REST_API}/endpoints/${ENDPOINT_ID}" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer ${RUNPOD_API_KEY}" \
-            -d "${payload_basic}")"
+            -d "${payload_with_standby}" 2>&1 || true)"
         actual_min="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersMin","?"))' 2>/dev/null || echo "?")"
         actual_max="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersMax","?"))' 2>/dev/null || echo "?")"
         actual_standby="$(echo "${result}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("workersStandby","n/a"))' 2>/dev/null || echo "n/a")"
@@ -123,7 +177,10 @@ scale_down() {
     _scaled_down=true
     log ""
     log "==> Scaling down to 0 workers..."
-    scale 0 0 || true
+    # WARMUP_EXIT_MAX_WORKERS: max workers left on the endpoint after Ctrl+C.
+    # 0 (default) blocks new requests until the next warmup (Flash setup);
+    # set it to 1 for the Hub endpoint so requests can still start a worker.
+    scale 0 "${WARMUP_EXIT_MAX_WORKERS:-0}" || true
     log "==> Scaled down."
 }
 trap scale_down INT TERM EXIT

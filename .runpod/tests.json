@@ -1,0 +1,39 @@
+{
+  "tests": [
+    {
+      "name": "list_models",
+      "input": {
+        "method": "GET",
+        "path": "/v1/models"
+      },
+      "timeout": 600000
+    },
+    {
+      "name": "chat_completion",
+      "input": {
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "body": {
+          "model": "nemotron",
+          "messages": [{ "role": "user", "content": "Say hello in one word." }],
+          "max_tokens": 16,
+          "temperature": 0,
+          "chat_template_kwargs": { "enable_thinking": false }
+        }
+      },
+      "timeout": 120000
+    }
+  ],
+  "config": {
+    "gpuTypeId": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpuCount": 1,
+    "allowedCudaVersions": ["12.8", "12.9", "13.0", "13.1", "13.2"],
+    "env": [
+      { "key": "PORT", "value": "8000" },
+      { "key": "PORT_HEALTH", "value": "8000" },
+      { "key": "HF_REPO", "value": "unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF" },
+      { "key": "QUANT", "value": "Q4_K_M" },
+      { "key": "LLAMA_CTX_SIZE", "value": "8192" }
+    ]
+  }
+}
