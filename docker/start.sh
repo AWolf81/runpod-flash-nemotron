@@ -87,7 +87,21 @@ status "starting"
 python3 "${APP_DIR}/handler.py" &
 PROXY_PID=$!
 
-shutdown() { kill "${LLAMA_PID:-}" "${PROXY_PID}" "${SEED_PID:-}" 2>/dev/null; exit 0; }
+# Remove this worker's half-written seed files, so a stopped seed (scale-down,
+# rollout) leaves no orphan on the volume. Seen 2026-12-30: 22.9 GB .partial left.
+clean_own_partials() {
+    [[ -n "${VOL_DIR:-}" && -d "${VOL_DIR}" ]] || return 0
+    find "${VOL_DIR}" -name "*.partial-${HOSTNAME:-$$}" -delete 2>/dev/null
+}
+shutdown() {
+    if [[ -n "${SEED_PID:-}" ]]; then
+        pkill -P "${SEED_PID}" 2>/dev/null   # the cp inside the seeding subshell
+        kill "${SEED_PID}" 2>/dev/null
+        clean_own_partials
+    fi
+    kill "${LLAMA_PID:-}" "${PROXY_PID}" 2>/dev/null
+    exit 0
+}
 trap shutdown SIGTERM SIGINT
 
 fail() {
@@ -102,6 +116,19 @@ hf_download() {
     status "downloading ${HF_REPO} ${QUANT} to $1"
     MODEL_PATH="$(python3 "${APP_DIR}/download.py" "${HF_REPO}" "${QUANT}" "$1" | tail -n 1)"
     [[ -f "${MODEL_PATH}" ]] || fail "model download failed (repo=${HF_REPO} quant=${QUANT})"
+}
+
+# huggingface_hub downloads to <dir>/.cache/.../*.incomplete and then moves the
+# file into place. On the global volume (FUSE) that move is a copy and the
+# .incomplete source stays: 86 GB of leftovers seen 2026-12-30. The .complete
+# marker, not HF's cache, decides what is on the volume, so drop the cache.
+drop_hf_cache() { rm -rf "$1/.cache"; }
+
+# Leftovers from seeds that were stopped hard (no SIGTERM cleanup). A running
+# seed of ~87 GB takes ~10 min; anything untouched for 2 h is dead.
+clean_stale_partials() {
+    find "${VOL_DIR}" -name "*.partial-*" -mmin +120 -print -delete 2>/dev/null \
+        | sed 's/^/    removed stale seed file: /'
 }
 
 # ── Volume marker ────────────────────────────────────────────────────────────
@@ -174,6 +201,7 @@ copy_from_volume() {
 seed_volume() {
     local f rel tmp
     mkdir -p "${VOL_DIR}"
+    clean_stale_partials
     while read -r f; do
         rel="${f#"${LOCAL_DIR}"/}"
         mkdir -p "$(dirname "${VOL_DIR}/${rel}")"
@@ -201,20 +229,14 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
     echo "    volume: ${VOL_DIR} (fs type: $(stat -f -c %T "${VOLUME_ROOT}" 2>/dev/null))"
     mkdir -p "${VOL_DIR}"
 
-    # A volume filled by an older version of this image has no marker yet:
-    # let huggingface_hub verify/finish it, then write the marker.
-    if [[ ! -f "${VOL_DIR}/${MARKER_NAME}" && -n "$(find_model "${VOL_DIR}")" ]]; then
-        exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
-        hf_download "${VOL_DIR}"
-        write_marker "${VOL_DIR}"
-        flock -u 9
-        MODEL_PATH=""   # verified on the volume: copy it to local disk below
-    fi
-
     if [[ ! -f "${VOL_DIR}/${MARKER_NAME}" ]]; then
-        # First start on this volume: download to the local disk (fast to load)
-        # and seed the volume in the background. If the size is unknown or the
-        # disk is too small, download to the volume and continue below.
+        # No marker: first start on this volume, an interrupted seed, or a
+        # volume filled by an older image. All the same: download to the local
+        # disk (fast to load) and (re)seed the volume in the background; the
+        # seed overwrites whatever files are there. If the size is unknown or
+        # the disk is too small, download to the volume and continue below.
+        # (Until 2026-12-30 a volume with files but no marker was re-downloaded
+        # in place on the volume: slow, and it left HF's .incomplete copies.)
         size=$(python3 "${APP_DIR}/download.py" --size "${HF_REPO}" "${QUANT}" 2>/dev/null || echo 0)
         [[ "${size}" =~ ^[0-9]+$ ]] || size=0
         [[ "${size}" -gt 0 ]] || echo "WARNING: could not get the model size from Hugging Face"
@@ -229,8 +251,11 @@ if [[ "${MODEL_SOURCE}" == "volume" ]]; then
             fi
         else
             exec 9>"${VOL_DIR}/.download.lock"; flock -w 7200 9
-            hf_download "${VOL_DIR}"
-            write_marker "${VOL_DIR}"
+            if [[ ! -f "${VOL_DIR}/${MARKER_NAME}" ]]; then   # another worker may have finished meanwhile
+                hf_download "${VOL_DIR}"
+                drop_hf_cache "${VOL_DIR}"
+                write_marker "${VOL_DIR}"
+            fi
             flock -u 9
             MODEL_PATH=""   # now on the volume: copy it to local disk below
         fi

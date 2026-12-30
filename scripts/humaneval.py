@@ -198,9 +198,12 @@ def get_completion(
     reasoning: str = "off",
     temperature: float = 0.0,
     top_p: float | None = None,
+    template_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     extra_body: dict[str, Any] = {}
-    kwargs = REASONING_KWARGS.get(reasoning)
+    # --template-kwargs replaces the Nemotron --reasoning mapping, for models
+    # with a different switch (e.g. DeepSeek: {"thinking_mode": "chat"}).
+    kwargs = template_kwargs if template_kwargs is not None else REASONING_KWARGS.get(reasoning)
     if kwargs is not None:
         extra_body["chat_template_kwargs"] = kwargs
 
@@ -372,7 +375,9 @@ def run_humaneval(args: argparse.Namespace) -> int:
         DEFAULT_MODEL,
     )
 
-    api_key = os.environ.get("RUNPOD_API_KEY", "")
+    # HUMANEVAL_API_KEY first: for endpoints with their own key (e.g. a pod's
+    # LLAMA_API_KEY); RunPod serverless endpoints use RUNPOD_API_KEY.
+    api_key = os.environ.get("HUMANEVAL_API_KEY", "") or os.environ.get("RUNPOD_API_KEY", "")
     output_path = ensure_output_path(args, model)
     summary_path = Path(args.summary_md) if args.summary_md else None
 
@@ -413,7 +418,10 @@ def run_humaneval(args: argparse.Namespace) -> int:
         print(f"  runtime  : {runtime_cfg}")
     print(f"  problems : {len(task_ids)} / 164")
     print(f"  workers  : {args.workers}")
-    print(f"  reasoning: {args.reasoning}  max_tokens={args.max_tokens}  temperature={args.temperature}")
+    if args.template_kwargs_parsed is not None:
+        print(f"  template : {json.dumps(args.template_kwargs_parsed)}  max_tokens={args.max_tokens}  temperature={args.temperature}")
+    else:
+        print(f"  reasoning: {args.reasoning}  max_tokens={args.max_tokens}  temperature={args.temperature}")
     print(f"  timeout  : {args.timeout}s per problem")
     print()
 
@@ -431,6 +439,7 @@ def run_humaneval(args: argparse.Namespace) -> int:
                 reasoning=args.reasoning,
                 temperature=args.temperature,
                 top_p=args.top_p,
+                template_kwargs=args.template_kwargs_parsed,
             )
             code = extract_code(completion["text"])
             check_problem, solution = build_program(problem, code)
@@ -557,7 +566,8 @@ def run_humaneval(args: argparse.Namespace) -> int:
         "avg_latency_s": round(avg_latency_s, 3),
         "workers": args.workers,
         "max_tokens": args.max_tokens,
-        "reasoning": args.reasoning,
+        "reasoning": args.reasoning if args.template_kwargs_parsed is None else "custom",
+        "template_kwargs": args.template_kwargs_parsed,
         "temperature": args.temperature,
         "top_p": args.top_p,
         "harness_version": 2,
@@ -595,6 +605,15 @@ def main() -> None:
         default="off",
         help="Nemotron thinking mode sent as chat_template_kwargs (default: off)",
     )
+    parser.add_argument(
+        "--template-kwargs",
+        type=str,
+        default="",
+        help="JSON sent as chat_template_kwargs, replacing --reasoning. "
+        "For models with another switch, e.g. DeepSeek V4.1: "
+        "'{\"thinking_mode\":\"thinking\",\"reasoning_effort\":75}' or '{\"thinking_mode\":\"chat\"}'. "
+        "With it, --max-tokens defaults to 8192.",
+    )
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0, greedy)")
     parser.add_argument("--top-p", type=float, default=None, help="top_p (default: not sent)")
     parser.add_argument("--timeout", type=float, default=10.0, help="Execution timeout per problem in seconds")
@@ -613,6 +632,16 @@ def main() -> None:
     args = parser.parse_args()
 
     args.n = max(1, min(args.n, 164))
+    args.template_kwargs_parsed = None
+    if args.template_kwargs:
+        try:
+            args.template_kwargs_parsed = json.loads(args.template_kwargs)
+        except json.JSONDecodeError as e:
+            parser.error(f"--template-kwargs is not valid JSON: {e}")
+        if not isinstance(args.template_kwargs_parsed, dict):
+            parser.error("--template-kwargs must be a JSON object")
+    if args.max_tokens <= 0 and args.template_kwargs_parsed is not None:
+        args.max_tokens = 8192
     if args.max_tokens <= 0:
         # 1024 cut off 2/164 answers (HumanEval/129, /130) in the 2026-12-29 run.
         args.max_tokens = 2048 if args.reasoning == "off" else 8192
